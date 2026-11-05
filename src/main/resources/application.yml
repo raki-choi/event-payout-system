@@ -1,0 +1,22 @@
+spring:
+  application:
+    name: event-payout-system
+
+  datasource:
+    url: "jdbc:mysql://127.0.0.1:3307/event_payout?connectionTimeZone=UTC"
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 30000
+
+  jpa:
+    hibernate:
+      ddl-auto: none
+    open-in-view: false
+
+server:
+  port: 8080
