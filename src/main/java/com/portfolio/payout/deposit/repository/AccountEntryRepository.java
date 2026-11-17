@@ -1,0 +1,38 @@
+
+package com.portfolio.payout.deposit.repository;
+
+import com.portfolio.payout.deposit.domain.AccountEntry;
+
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Slice;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+import java.time.LocalDate;
+import java.util.List;
+import java.util.UUID;
+
+public interface AccountEntryRepository
+        extends JpaRepository<AccountEntry, Long> {
+
+    // 1. 계좌별 거래기간 조회
+    Slice<AccountEntry> findByAccountNoAndTranDateBetween(
+            String accountNo,
+            LocalDate startDate,
+            LocalDate endDate,
+            Pageable pageable
+    );
+
+    // 2. 고객별 거래기간 조회
+    Slice<AccountEntry> findByCustomerNoAndTranDateBetween(
+            String customerNo,
+            LocalDate startDate,
+            LocalDate endDate,
+            Pageable pageable
+    );
+
+    // 3. 금융거래 UUID 기준 조회
+    List<AccountEntry>
+    findByTranUuidOrderByAccountNoAscTranDateAscTranSeqAsc(
+            UUID tranUuid
+    );
+}
