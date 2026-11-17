@@ -1,6 +1,7 @@
 
 package com.portfolio.payout.deposit.repository;
 
+import com.portfolio.payout.deposit.domain.Account;
 import com.portfolio.payout.deposit.domain.AccountEntry;
 import jakarta.persistence.EntityManager;
 
@@ -37,6 +38,9 @@ class AccountEntryRepositoryIntegrationTest {
 
     private static final LocalDate TRAN_DATE =
             LocalDate.of(2026, 11, 16);
+
+    @Autowired
+    private AccountRepository accountRepository;
 
     @Autowired
     private AccountEntryRepository repository;
@@ -368,4 +372,55 @@ class AccountEntryRepositoryIntegrationTest {
                 ))
         ).isInstanceOf(DataIntegrityViolationException.class);
     }
+
+    // Test 7. 최대 TRAN_SEQ 조회 테스트
+    @Test
+    void findMaxTranSeqTest() {
+
+        // 거래내역이 없으면 0
+        Integer initialMax =
+                repository.findMaxTranSeq(
+                        account1, TRAN_DATE
+                );
+
+        assertThat(initialMax).isZero();
+
+        // 동일 계좌, 동일 업무일자
+        repository.saveAndFlush(entry(
+                account1, customer1,
+                TRAN_DATE, 1,
+                "DEBIT", -1000L, UUID.randomUUID()
+        ));
+
+        repository.saveAndFlush(entry(
+                account1, customer1,
+                TRAN_DATE, 2,
+                "CREDIT", 2000L, UUID.randomUUID()
+        ));
+
+        Integer maxSeq =
+                repository.findMaxTranSeq(
+                        account1, TRAN_DATE
+                );
+
+        assertThat(maxSeq).isEqualTo(2);
+
+        // 다음 거래순번
+        int nextSeq = Math.addExact(maxSeq, 1);
+
+        assertThat(nextSeq).isEqualTo(3);
+    }
+
+    // Test 8. Account FOR UPDATE 테스트
+    @Test
+    void findAccountForUpdateTest() {
+
+        Account account = accountRepository
+                .findByAccountNoForUpdate(account1)
+                .orElseThrow();
+
+        assertThat(account.getAccountNo())
+                .isEqualTo(account1);
+    }
+
 }

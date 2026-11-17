@@ -7,9 +7,11 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Slice;
 import org.springframework.data.jpa.repository.JpaRepository;
 
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
 import java.time.LocalDate;
-import java.util.List;
-import java.util.UUID;
+import java.util.*;
 
 public interface AccountEntryRepository
         extends JpaRepository<AccountEntry, Long> {
@@ -35,4 +37,17 @@ public interface AccountEntryRepository
     findByTranUuidOrderByAccountNoAscTranDateAscTranSeqAsc(
             UUID tranUuid
     );
+
+    @Query("""
+    SELECT COALESCE(MAX(e.tranSeq), 0)
+    FROM AccountEntry e
+    WHERE e.accountNo = :accountNo
+      AND e.tranDate = :tranDate
+    """)
+    Integer findMaxTranSeq(
+            @Param("accountNo") String accountNo,
+            @Param("tranDate") LocalDate tranDate
+    );
+
+    boolean existsByTranUuid(UUID uuid);
 }
