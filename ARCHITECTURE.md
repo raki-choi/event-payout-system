@@ -1,0 +1,71 @@
+# Event Payout System — Architecture (A안)
+
+> 기준: 2026-11-22, GitHub `main` PR #2 병합 이후. **구현 완료와 설계 예정은 구분한다.**
+> 이 문서는 개인 Spring Boot 포트폴리오의 설계 기준이며, 과거 은행 실무의 Oracle/XA 구조를 그대로 사용한다고 주장하지 않는다.
+
+## 1. 목표 및 현재 형상
+
+Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, JUnit 기반 이벤트 당첨금 실시간 지급 시스템.
+
+- **IMPLEMENTED:** V1~V7 원장(Migration/Entity/Repository), 일반 계좌 간 이체 `DepositTransferService.transfer(TransferCommand)`, 관련 단위·DB 통합 테스트 코드.
+- **PR #1:** 이벤트 지급 마스터(V6)와 이력(V7) 구현.
+- **PR #2:** `DepositTransferRetryService`와 해당 테스트 삭제. **금융거래의 자동 데드락 재시도는 사용하지 않는다.**
+- **PLANNED:** 지급 TX1/TX2/TX3 서비스, FAILED 재거래, COMMIT 불명확 결과 대사, 지급 동시성·장애 테스트, Codex 변경 검증 루프.
+- **범위 밖:** Redis/Kafka/Outbox, AWS, 분개·배치 정산 기반 재설계. 추가하려면 사용자 승인 필요.
+
+## 2. 불변조건
+
+1. 업무 멱등키 `(customer_no, event_product_id, payout_period_key)`는 `events_payouts`의 DB UNIQUE로 보증. 동일 고객·상품·기간은 마스터 한 ROW.
+2. `event_main.event_amount`는 참고용 예산이며 거래마다 차감하거나 잠그지 않는다. 실제 지급계좌 잔액을 차감한다. 공통 지급계좌 Hot Row 경합은 A안의 알려진 한계.
+3. TX1의 PROCESSING 마스터 + 최초 지급이력은 **독립 COMMIT**. 이후 TX2 실패로 소멸하면 안 된다.
+4. TX2의 출금·입금 잔액 변경 + `account_entries` DEBIT/CREDIT 2건 + 마스터 COMPLETED + COMPLETED 이력은 **하나의 물리적 DB 트랜잭션**에서 전부 COMMIT하거나 전부 ROLLBACK한다.
+5. TX2 데드락 시 **자동 재시도하지 않는다**. 전체 롤백·미지급이 확정된 경우에만 TX3에서 FAILED를 기록한다.
+6. TX2 COMMIT 응답 유실·연결 단절 등 결과가 불명확할 때는 FAILED로 단정하거나 재송금하지 않는다. UUID 기준 대사 또는 REVIEW_REQUIRED로 관리한다.
+7. `events_payouts_history`는 상태 변경마다 INSERT만 한다. `attempt_no`는 고객의 새 금융거래 시도 번호, 이력 `tran_seq`는 **같은 UUID 안의 상태 사건 순번**. `account_entries.tran_seq`(계좌/일자별 순번)와 혼동 금지.
+8. 고객 재거래는 **확정 FAILED 및 미지급 검증 후** 새 UUID와 증가한 `attempt_no`로 같은 지급 마스터 ROW에서 수행. 금액·출금계좌·입금계좌·업무기간 등 경제적 입력은 임의 변경 금지.
+9. REVIEW_REQUIRED에서 고객 자동 재거래 금지. 처리 중인 TX2를 대사 작업이 오류로 오판하지 않도록 마스터 잠금과 상태를 재확인한다.
+
+## 3. 예정 트랜잭션 흐름
+
+**TX1 — 선점 (PLANNED)**
+- 이벤트·상품 유효 기간/상태, 고객·계좌, 지급주기·기간키, 지급액 상한 및 계좌 연관성 검증.
+- 최초 요청이면 새 UUID와 PROCESSING 마스터 및 이력(`attempt_no=1`, `tran_seq=1`) INSERT 후 COMMIT.
+- 동시에 들어온 업무키 중복 요청은 DB UNIQUE 경쟁을 고려해 처리; 먼저 저장된 마스터의 상태를 재조회. 사전 SELECT만으로 멱등성을 보증하지 않는다.
+- 이미 FAILED인 경우 실제 미지급이 확인된 별도 고객 요청만 재거래 허용.
+
+**TX2 — 출금·입금 (PLANNED)**
+- TX1 COMMIT이 확인된 뒤 별도 Spring 트랜잭션에서 시작.
+- 지급 마스터 `FOR UPDATE` 후 UUID 및 PROCESSING 확인. 이후 계좌번호 오름차순 잠금.
+- 기존 `DepositTransferService.transfer()`를 **같은 TX2 트랜잭션에 참여**시킨다. 해당 메서드는 현재 `@Transactional(isolation = READ_COMMITTED)`이며 기본 전파 `REQUIRED`다. TX2도 격리수준·전파 설정을 일관되게 정의하고 테스트한다.
+- 계좌 잔액 및 `account_entries` 2건 처리 후 마스터 COMPLETED, 동일 UUID의 COMPLETED 이력 INSERT. 하나의 COMMIT으로 확정.
+- 데드락이면 TX2 전체를 ROLLBACK한 뒤 종료. 반복문, 백오프, `@Retryable`, 기존 삭제된 RetryService의 재도입 금지.
+
+**TX3 — 확정 오류 후처리 (PLANNED)**
+- 오케스트레이터는 TX2의 트랜잭션 경계가 완전히 종료된 뒤 오류를 해석한다.
+- **전체 ROLLBACK과 미지급이 확실할 때만** 새 독립 트랜잭션에서 마스터 잠금, UUID/상태 재검증 후 FAILED 및 동일 UUID의 FAILED 이력을 COMMIT.
+- MySQL 1213(데드락)은 보통 희생 트랜잭션 전체가 롤백되지만, MySQL 1205(잠금 대기 초과)는 기본 동작에서 문장만 롤백될 수 있다. 예외 종류만 보고 TX3 진입하지 말고 Spring의 실제 전체 트랜잭션 종료를 보장할 것.
+- COMMIT 불명확, DB 연결 단절: TX3 즉시 FAILED 금지. 기존 UUID 대사·REVIEW_REQUIRED 후보로 관리.
+- TX3 자체 실패 시 TX1 PROCESSING은 남아 있을 수 있으므로 대사 대상에 포함.
+
+**Step 8 — 미완료 거래 대사 (PLANNED)**
+- 동일 UUID의 `account_entries` 출금/입금 쌍, 날짜, 계좌, 금액을 검사하고 TX2 진행·잠금 상태를 고려하여 결과 확정.
+- 대사는 **새 금융거래를 실행하지 않는다.**
+
+## 4. 완료 검증 기준 (아직 통과 주장 금지)
+
+- TX2 강제 ROLLBACK 후 TX1 PROCESSING 마스터·최초 이력 유지.
+- TX2 계좌 잔액·DEBIT/CREDIT 2건·COMPLETED 마스터·이력이 원자적 COMMIT 또는 ROLLBACK.
+- 동일 업무키 병행 요청에 중복 지급 0건.
+- 데드락 유도 시 TX2 **정확히 1회** 실행, TX3 FAILED, 부분 잔액 변경 없음.
+- FAILED 고객 재거래는 새 UUID/`attempt_no`, 이전 이력 보존.
+- COMMIT 결과 불명확 시 재이체·성급한 FAILED 확정 없음.
+- 계좌 잠금 경합·Hot Row에 대한 실제 TPS, p95, DB 잠금 대기 측정은 별도 검증.
+- 기존 수신 이체 회귀 테스트 유지 및 전체 Gradle 테스트 실제 실행 로그 확보.
+
+## 5. 설계와 구현의 차이
+
+- V2 `accounts`의 물리 DDL에는 `CHECK(balance >= 0)`가 없다(과거 설계 노트의 표현과 차이). 수정 필요 시 V2 재작성 금지, 별도 승인을 거친 새 Migration.
+- V4의 실제 시간 CHECK는 `event_start_datetime <= event_end_datetime`이다.
+- JPA `@Immutable`는 HISTORY에 대한 직접 SQL UPDATE까지 금지하지 않는다.
+- 정확한 컬럼 및 인덱스는 `DATABASE.md`와 적용된 Flyway 파일이 기준.
+- 비공개 노션 설계 기록: **Event Payout System — A안 아키텍처·원장·트랜잭션 설계 기준서 v1.0**. 다른 채팅에서는 Notion에서 제목으로 조회하되 원문이 확인되지 않으면 추측하지 않는다.
