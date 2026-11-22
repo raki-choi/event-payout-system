@@ -23,6 +23,10 @@
 10. Do not edit already applied Flyway V1–V7, run Flyway `repair`/`clean`, drop tables, force-push, erase tests, change permissions, or add schema migrations without explicit scope approval.
 11. No unauthorized Redis, Kafka, cloud deployment, queues, accounting redesign, new frameworks or unrelated refactors.
 12. Do not reveal secret values or include .env files in diffs. `@Immutable` is not SQL-level immutable storage.
+13. **TX1 unknown COMMIT result is also an idempotency hazard:** on lost acknowledgment, look up the existing master by business key and verify UUID / initial history before deciding whether the claim succeeded. Do not blindly insert again or automatically start TX2; keep unresolved cases pending reconciliation.
+14. Enforce the state transition matrix in `ARCHITECTURE.md`. In particular COMPLETED is terminal for ordinary customer requests, FAILED → PROCESSING needs verified nonpayment + new UUID/attempt, and REVIEW_REQUIRED cannot trigger automated customer repayment.
+15. Server-side validation must compare the payout debit account to the event funding account and verify recipient account ownership. `payout_max_amount` is a cap, not a fixed award. Do not trust a client-supplied amount or period key without an approved server-side entitlement rule. **Payout amount source/formula, business-date timezone and period cutoff remain open decisions**; request a decision in plan-only work, do not invent one.
+16. Do not classify every caught `RuntimeException` as a confirmed TX2 rollback; differentiate TX1 uncertain COMMIT, TX2 confirmed full rollback, and TX2 uncertain COMMIT outcome. Only call TX3 after the outer transaction has fully exited and nonpayment is established.
 
 ## Working process
 
@@ -39,7 +43,10 @@
 - No partial writes after error or deadlock, no implicit re-execution of TX2, and FAILED only when full rollback is known.
 - Concurrent same-business-key payout requests produce at most one successful payment.
 - A confirmed FAILED/customer re-request creates a new UUID and attempt number without destroying previous history.
-- COMMIT acknowledgment lost: do not issue another transfer and do not immediately finalize FAILED.
+- TX1 COMMIT acknowledgment lost: inspect business key / existing master and history, do not duplicate the claim or issue an unverified TX2.
+- TX2 COMMIT acknowledgment lost: do not issue another transfer and do not immediately finalize FAILED.
+- State transition tests including prohibited COMPLETED → FAILED/PROCESSING and REVIEW_REQUIRED → customer retry.
+- Reject tampered payout amount, over-cap payments, a recipient account owned by a different customer, mismatched event funding account, and malformed period key; test period rollover after business timezone policy is chosen.
 - Live TX2 versus reconciliation must not incorrectly finalize failure.
 - Run preexisting deposit-transfer regression tests as well as new payout tests.
 
@@ -48,9 +55,9 @@
 Windows PowerShell (Gradle Wrapper):
 ```powershell
 .\gradlew.bat test
-.\gradlew.bat test --tests "com.portfolio.payout.event.ExampleIntegrationTest"
+.\gradlew.bat test --tests "com.portfolio.payout.deposit.service.DepositTransferServiceIntegrationTest"
 ```
-`test` runs the test task; `--tests` filters to specified test classes/methods. Actual integration tests need MySQL and configured `DB_USERNAME`/`DB_PASSWORD` environment variables.
+`test` runs the test task; `--tests` filters to specified test classes/methods. The referenced integration test **actually exists** and uses `@ActiveProfiles("local")`; do not assume its local configuration is supplied in an isolated Codex environment. Actual integration tests need reachable MySQL, a suitable local profile, and configured `DB_USERNAME`/`DB_PASSWORD` environment variables. Report skipped/blocked tests as such, never PASS.
 
 ## Response format
 

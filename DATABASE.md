@@ -41,6 +41,10 @@ These tables are MySQL InnoDB/utf8mb4; timestamps use `DATETIME(6)`.
 - **Indexes:** `(event_id,event_product_id,tran_date)`, `(tran_date,payout_status,processing_started_datetime)`, `(payout_status,processing_started_datetime)`, `(tran_uuid)`.
 - DB CHECK enforces amount positive and supported status. The schema does not validate the period-key format or legal transitions.
 - Master UUID index is **nonunique**; a UUID identifies an *attempt*, not a business idempotency key.
+- **Application-level validations not guaranteed by the schema:** `debit_account_no` must match the corresponding `event_main.event_account`; `credit_account_no` must belong to `customer_no`. Existing FKs validate account existence, not these business relationships.
+- V5 `payout_max_amount` is an **upper bound**, not the actual award. The server must determine/verify the entitlement amount and enforce `0 < payout_amount <= payout_max_amount`. **Authoritative award calculation and eligibility source remain undecided**: do not infer a fixed payout or trust a client amount.
+- `payout_period_key` is a business key to derive using the product payout cycle. DB V6 does not enforce the format. The business calendar/timezone for ONCE/MONTHLY/DAILY boundaries and `tran_date` must be agreed before implementation; this document does not silently choose UTC or KST.
+- State transition validation is an application responsibility, not enforced by the V6 status CHECK. See `ARCHITECTURE.md` for the proposed transition matrix and transaction guard conditions.
 
 ## 3. V7 EVENTS_PAYOUTS_HISTORY — 16 columns
 
@@ -77,7 +81,7 @@ These tables are MySQL InnoDB/utf8mb4; timestamps use `DATETIME(6)`.
 3. V7 FK does not by itself ensure history's copied customer/product/period equals the master. `EventPayoutHistory.fromPayout()` copies fields, but direct SQL requires caution.
 4. V7 UNIQUE does not guarantee contiguous `tran_seq`. The TX service must assign sequence under a correct locking strategy.
 5. The shared funding account is an intentional Hot Row. Account number lock ordering limits deadlock opportunities, not serialization.
-6. Application JDBC config includes `connectionTimeZone=UTC`; use a consistent UTC transaction business-date and timestamp policy.
+6. Application JDBC config includes `connectionTimeZone=UTC`, but this does **not** select the business calendar/date used for payout period keys. Store instants and business dates consistently only after confirming the intended Korea business-date policy.
 
 ## 5. Flyway discipline and read-only verification
 

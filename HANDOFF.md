@@ -22,7 +22,7 @@
 ## Approved financial behavior (2026-11-22)
 
 - **One-shot financial execution:** on a confirmed MySQL deadlock, do **not** automatically retry TX2, its inner transfer, or the same UUID.
-- **TX1 (planned):** independently COMMIT a payout master PROCESSING record and an append-only PROCESSING history row. DB UNIQUE on `(customer_no,event_product_id,payout_period_key)` is authoritative for duplicate business claims.
+- **TX1 (planned):** independently COMMIT a payout master PROCESSING record and an append-only PROCESSING history row. DB UNIQUE on `(customer_no,event_product_id,payout_period_key)` is authoritative for duplicate business claims. **If TX1 COMMIT acknowledgment is lost**, query existing business-key master/UUID/initial history before any further action; no duplicate claim or automatic TX2.
 - **TX2 (planned):** in a new physical transaction, lock the payout master; verify PROCESSING/UUID; call existing deposit transfer within the **same DB transaction**; atomically COMMIT two balance updates, DEBIT/CREDIT account entries, COMPLETED master, and COMPLETED history.
 - **TX3 (planned):** only after *complete TX2 rollback and confirmed nonpayment*, independently lock the master, verify UUID/state, and COMMIT FAILED + FAILED history. No automatic TX2 re-execution.
 - **Unknown COMMIT result:** connection loss or missing acknowledgment is not proof of failure. Do not immediately write FAILED or pay again. Reconcile UUID, account entries, dates/accounts/amount; when inconclusive hold for REVIEW_REQUIRED.
@@ -40,6 +40,8 @@
 6. MySQL 1213 deadlock and 1205 lock wait timeout differ; ensure the **full TX2 transaction** actually rolled back before TX3, not just one failed statement.
 7. Spring proxy boundaries, `REQUIRED` propagation, and self-invocation need integration tests. A nested transaction that commits the transfer separately from payout completion violates TX2 atomicity.
 8. A test mocking an exception proves call count, **not** physical rollback, uncertain COMMIT handling, or correct TX3 behavior.
+9. Financial state transitions are defined in `ARCHITECTURE.md`: COMPLETED is terminal; FAILED customer re-request requires confirmed nonpayment, a new UUID and increased `attempt_no`; REVIEW_REQUIRED prohibits automatic customer repayment.
+10. **Unresolved before TX1 implementation:** the authoritative award amount/eligibility calculation (`payout_max_amount` is a cap only), the business date/timezone used for DAILY/MONTHLY period keys and `tran_date`, and validation of payout debit account against event funding account and credit account against customer owner. Codex must present alternatives and seek a developer decision instead of inventing rules.
 
 ## Next development stage — Step 7 (not implemented)
 
@@ -55,4 +57,4 @@
 
 ## Suggested Codex plan-only prompt
 
-> Read the repository root AGENTS.md, ARCHITECTURE.md, DATABASE.md, HANDOFF.md and current Git branch/source/test files. Do not modify files. Design the minimum-change TX1/TX2/TX3 payout implementation that reuses DepositTransferService in one physical TX2 transaction. There is **NO automatic deadlock retry**. Distinguish confirmed rollback from ambiguous COMMIT, prevent duplicate payments, preserve DB UNIQUE business idempotency and append-only history, and list full MySQL integration tests for every failure outcome. Explain transaction proxy/propgation pitfalls and call out choices requiring developer approval. Do not edit Flyway V1–V7. Report assumptions, evidence, and unknowns.
+> Read the repository root AGENTS.md, ARCHITECTURE.md, DATABASE.md, HANDOFF.md and current Git branch/source/test files. Do not modify files. Design the minimum-change TX1/TX2/TX3 payout implementation that reuses DepositTransferService in one physical TX2 transaction. There is **NO automatic deadlock retry**. Distinguish confirmed rollback from ambiguous COMMIT, prevent duplicate payments, preserve DB UNIQUE business idempotency and append-only history, and list full MySQL integration tests for every failure outcome, including TX1 acknowledgment loss and invalid payout amount/account/period inputs. Explain transaction proxy/propagation pitfalls and call out choices requiring developer approval. Do not edit Flyway V1–V7. Report assumptions, evidence, and unknowns.

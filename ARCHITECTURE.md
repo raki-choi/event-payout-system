@@ -32,6 +32,12 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - 최초 요청이면 새 UUID와 PROCESSING 마스터 및 이력(`attempt_no=1`, `tran_seq=1`) INSERT 후 COMMIT.
 - 동시에 들어온 업무키 중복 요청은 DB UNIQUE 경쟁을 고려해 처리; 먼저 저장된 마스터의 상태를 재조회. 사전 SELECT만으로 멱등성을 보증하지 않는다.
 - 이미 FAILED인 경우 실제 미지급이 확인된 별도 고객 요청만 재거래 허용.
+- **TX1 COMMIT 응답 유실/결과 불명확:** 동일 업무키로 기존 마스터·UUID·첫 PROCESSING 이력의 존재와 일관성을 먼저 조회한다. 사전 확인 없이 새 마스터를 INSERT하거나 같은 지급 시도를 자동 재실행/중복 TX2 호출하지 않는다. 상태가 확정되지 않으면 보류·대사 대상으로 관리한다. DB 조회가 불가능하면 성공 또는 실패로 단정하지 않는다.
+
+**TX1 입력값의 업무 검증 책임 (서버 측):**
+- `event_main.event_account`와 요청의 `debit_account_no`가 일치하는지 확인하고, `credit_account_no`가 지급 대상 `customer_no`에 속하는지 검증한다. FK는 계좌 *존재*만 보장하며 계좌 *소유 관계*는 보장하지 않는다.
+- `event_products.payout_max_amount`는 **상한액**이지 자동 지급액이 아니다. 실제 `payout_amount`는 서버에서 신뢰 가능한 당첨 조건/정책에 따라 산정 또는 검증해야 하며 `0 < payout_amount <= payout_max_amount`를 만족해야 한다. **금액 산정의 구체적인 소스·산식은 아직 미확정**이므로 Codex가 임의로 고정 금액이나 클라이언트 입력 신뢰 정책을 만들어서는 안 된다.
+- `payout_cycle`의 ONCE/MONTHLY/DAILY 규칙으로 `payout_period_key`를 서버에서 파생·검증한다. **기간키의 업무 기준 시간대(예: Asia/Seoul)와 `tran_date` 부여 정책은 미확정**이다. 현재 JDBC의 `connectionTimeZone=UTC`만으로 한국 금융 업무일이 정의되지는 않는다; 적용 전 별도 설계 확인이 필요하다.
 
 **TX2 — 출금·입금 (PLANNED)**
 - TX1 COMMIT이 확인된 뒤 별도 Spring 트랜잭션에서 시작.
@@ -45,24 +51,52 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - **전체 ROLLBACK과 미지급이 확실할 때만** 새 독립 트랜잭션에서 마스터 잠금, UUID/상태 재검증 후 FAILED 및 동일 UUID의 FAILED 이력을 COMMIT.
 - MySQL 1213(데드락)은 보통 희생 트랜잭션 전체가 롤백되지만, MySQL 1205(잠금 대기 초과)는 기본 동작에서 문장만 롤백될 수 있다. 예외 종류만 보고 TX3 진입하지 말고 Spring의 실제 전체 트랜잭션 종료를 보장할 것.
 - COMMIT 불명확, DB 연결 단절: TX3 즉시 FAILED 금지. 기존 UUID 대사·REVIEW_REQUIRED 후보로 관리.
+- **오류 후처리 분기:** `catch (RuntimeException)` 등으로 포착한 모든 오류를 기계적으로 TX3로 넘기지 않는다. TX2가 Spring 트랜잭션 프록시 경계를 완전히 빠져나왔는지, 실패한 거래의 전체 ROLLBACK이 확정되었는지, COMMIT 결과를 알 수 있는지 구분한다. TX3를 수행하더라도 마스터 UUID·상태 재검증 실패 시 FAILED를 덮어쓰지 않는다.
 - TX3 자체 실패 시 TX1 PROCESSING은 남아 있을 수 있으므로 대사 대상에 포함.
 
 **Step 8 — 미완료 거래 대사 (PLANNED)**
 - 동일 UUID의 `account_entries` 출금/입금 쌍, 날짜, 계좌, 금액을 검사하고 TX2 진행·잠금 상태를 고려하여 결과 확정.
 - 대사는 **새 금융거래를 실행하지 않는다.**
 
-## 4. 완료 검증 기준 (아직 통과 주장 금지)
+## 4. 지급상태 전이와 장애 분류 (Step 7 설계 기준)
+
+| 현재 상태 | 다음 상태 | 처리 책임 | 허용 조건 |
+|---|---|---|---|
+| 원장 없음 | PROCESSING | TX1 | 새로운 업무키 선점·최초 이력 원자적 INSERT 및 COMMIT |
+| PROCESSING | COMPLETED | TX2 | 동일 UUID의 계좌 이체·완료 원장을 단일 COMMIT |
+| PROCESSING | FAILED | TX3 | **동일 UUID의 전체 TX2 ROLLBACK 및 미지급 확정** |
+| PROCESSING | REVIEW_REQUIRED | 대사/후속처리 | 현재 실행 중 TX2가 아님을 확인하고 결과 확정 불가능 |
+| FAILED | PROCESSING | 별도 고객 TX1 | 이전 미지급 검증, 새 UUID·증가한 `attempt_no`, 같은 업무키 마스터 재사용 |
+| REVIEW_REQUIRED | COMPLETED 또는 FAILED | 대사/운영 판단 | 자금 이동과 기존 UUID의 증거를 확인하고 상태 확정 |
+| COMPLETED | PROCESSING/FAILED | **금지** | 지급완료 후 자동 재시도·실패 상태 덮어쓰기 금지 |
+
+- 위 표는 **이미 합의한 정책의 구현 가이드**이며, 모든 상태 전이는 마스터 잠금 및 UUID·이력 순번의 일관성을 전제로 한다. 대사·운영 판단의 세부 API/권한/스케줄은 Step 8의 후속 결정 사항이다.
+- `PROCESSING` 상태가 오래 지속된다는 이유만으로 FAILED나 REVIEW_REQUIRED로 즉시 전환하지 않는다. 진행 중인 TX2와 COMMIT 불확실성을 먼저 배제한다.
+
+| 오류·결과 | 권장 처리 |
+|---|---|
+| TX2 데드락 (MySQL 1213/40001), 전체 ROLLBACK 확인 | 자동 재시도 없이 TX3 FAILED |
+| TX2 잠금 대기 시간 초과 (MySQL 1205) | 문장 롤백 가능성을 감안하여 **TX2 전체 트랜잭션을 확실하게 종료·롤백**한 후에만 TX3 판단 |
+| TX2 업무 오류/SQL 오류, 전체 ROLLBACK 및 미지급 확인 | TX3 FAILED |
+| TX1 COMMIT 응답 유실 | 동일 업무키·UUID·최초 이력 조회, 중복 INSERT/지급 실행 금지; 불확실하면 보류 |
+| TX2 COMMIT 결과 불명확/연결 장애 | TX3 즉시 FAILED 및 재송금 금지; UUID 대사 또는 REVIEW_REQUIRED |
+| TX3 실패 | TX1 PROCESSING이 남을 수 있음; 다시 이체하지 않고 대사 대상으로 관리 |
+
+## 5. 완료 검증 기준 (아직 통과 주장 금지)
 
 - TX2 강제 ROLLBACK 후 TX1 PROCESSING 마스터·최초 이력 유지.
 - TX2 계좌 잔액·DEBIT/CREDIT 2건·COMPLETED 마스터·이력이 원자적 COMMIT 또는 ROLLBACK.
 - 동일 업무키 병행 요청에 중복 지급 0건.
+- **TX1 COMMIT 응답 유실:** 업무키 기준 기존 원장을 조회하고 중복 마스터/중복 TX2 실행 없이 보류·확인.
+- **금액·계좌·기간키 변조:** 상한 초과·0원·비대상 고객 계좌·이벤트 지급계좌 불일치·잘못된 지급기간키 요청을 서버에서 차단.
+- **상태 전이:** 허용 전이만 수행하고 COMPLETED에서 재처리/FAILED로의 전이를 거부.
 - 데드락 유도 시 TX2 **정확히 1회** 실행, TX3 FAILED, 부분 잔액 변경 없음.
 - FAILED 고객 재거래는 새 UUID/`attempt_no`, 이전 이력 보존.
 - COMMIT 결과 불명확 시 재이체·성급한 FAILED 확정 없음.
 - 계좌 잠금 경합·Hot Row에 대한 실제 TPS, p95, DB 잠금 대기 측정은 별도 검증.
 - 기존 수신 이체 회귀 테스트 유지 및 전체 Gradle 테스트 실제 실행 로그 확보.
 
-## 5. 설계와 구현의 차이
+## 6. 설계와 구현의 차이
 
 - V2 `accounts`의 물리 DDL에는 `CHECK(balance >= 0)`가 없다(과거 설계 노트의 표현과 차이). 수정 필요 시 V2 재작성 금지, 별도 승인을 거친 새 Migration.
 - V4의 실제 시간 CHECK는 `event_start_datetime <= event_end_datetime`이다.
