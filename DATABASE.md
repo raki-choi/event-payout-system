@@ -1,91 +1,91 @@
-# Event Payout System — Database Reference
+# Event Payout System — 데이터베이스 기준 문서
 
-> Reviewed: GitHub `main` migrations V1–V7 and entity/repository sources, 2026-11-22. This is a **schema reference**, not proof of live DB schema or test execution. Inspect the actual migration before altering SQL.
+> 검토 기준: 2026-11-22 GitHub `main`의 마이그레이션 V1–V7 및 Entity/Repository 소스. 이 문서는 **스키마 참조 문서**이며 실제 DB 스키마 또는 테스트 실행 완료의 증거가 아닙니다. SQL 변경 전에는 실제 마이그레이션을 확인하세요.
 
-## 1. Seven physical tables
+## 1. 물리 테이블 7개
 
-| Version | Table | Role and keys |
+| 버전 | 테이블 | 역할 및 키 |
 |---|---|---|
-| V1 | `customers` | customer PK `customer_no`, status `ACTIVE/SUSPENDED/CLOSED`, index `(join_date,status)` |
-| V2 | `accounts` | account PK `account_no`, FK `customer_no`, `balance BIGINT NOT NULL DEFAULT 0`; index `(customer_no)` |
-| V3 | `account_entries` | PK `entry_id`, account FK; UNIQUE `(account_no,tran_date,tran_seq)`, indexes `(customer_no,tran_date,account_no)`, `(tran_uuid)` |
-| V4 | `event_main` | PK `event_id`, event source-account FK; date interval, status, informational budget |
-| V5 | `event_products` | PK `event_product_id`, event FK; UNIQUE `(event_id,product_code)` and `(event_id,event_product_id)` |
-| V6 | `events_payouts` | PK `payout_id`; one business payout per customer/product/period |
-| V7 | `events_payouts_history` | PK `payout_history_id`; append-only status history for each payment attempt UUID |
+| V1 | `customers` | 고객 PK `customer_no`, 상태 `ACTIVE/SUSPENDED/CLOSED`, 인덱스 `(join_date,status)` |
+| V2 | `accounts` | 계좌 PK `account_no`, FK `customer_no`, `balance BIGINT NOT NULL DEFAULT 0`, 인덱스 `(customer_no)` |
+| V3 | `account_entries` | PK `entry_id`, 계좌 FK, UNIQUE `(account_no,tran_date,tran_seq)`, 인덱스 `(customer_no,tran_date,account_no)` 및 `(tran_uuid)` |
+| V4 | `event_main` | PK `event_id`, 이벤트 지급계좌 FK, 기간·상태·참고용 예산 |
+| V5 | `event_products` | PK `event_product_id`, 이벤트 FK, UNIQUE `(event_id,product_code)` 및 `(event_id,event_product_id)` |
+| V6 | `events_payouts` | PK `payout_id`, 고객·상품·기간별 하나의 업무 지급 건 |
+| V7 | `events_payouts_history` | PK `payout_history_id`, 지급 시도 UUID별 상태 변경 이력(INSERT 전용) |
 
-These tables are MySQL InnoDB/utf8mb4; timestamps use `DATETIME(6)`.
+모든 테이블은 MySQL InnoDB/utf8mb4 기반이며 일시 컬럼에는 `DATETIME(6)`을 사용합니다.
 
-## 2. V6 EVENTS_PAYOUTS — 15 columns
+## 2. V6 EVENTS_PAYOUTS — 컬럼 15개
 
-| Column | Type | Meaning |
+| 컬럼 | 타입 | 의미 |
 |---|---|---|
-| payout_id | BIGINT AUTO_INCREMENT PK | Master ID |
-| event_id | BIGINT NOT NULL | Event ID |
-| event_product_id | BIGINT NOT NULL | Product ID |
-| customer_no | VARCHAR(20) NOT NULL | Beneficiary |
+| payout_id | BIGINT AUTO_INCREMENT PK | 지급 마스터 ID |
+| event_id | BIGINT NOT NULL | 이벤트 ID |
+| event_product_id | BIGINT NOT NULL | 상품 ID |
+| customer_no | VARCHAR(20) NOT NULL | 지급 대상 고객 |
 | payout_period_key | VARCHAR(10) NOT NULL | `ONCE` / `YYYY-MM` / `YYYY-MM-DD` |
-| debit_account_no | VARCHAR(30) NOT NULL | Funding account |
-| credit_account_no | VARCHAR(30) NOT NULL | Recipient account |
-| tran_uuid | BINARY(16) NOT NULL | Current real transfer attempt |
-| tran_date | DATE NOT NULL | Business date |
-| payout_amount | BIGINT NOT NULL | Fixed amount; CHECK > 0 |
+| debit_account_no | VARCHAR(30) NOT NULL | 지급 출금계좌 |
+| credit_account_no | VARCHAR(30) NOT NULL | 수취계좌 |
+| tran_uuid | BINARY(16) NOT NULL | 현재 실제 이체 시도 |
+| tran_date | DATE NOT NULL | 거래 업무일자 |
+| payout_amount | BIGINT NOT NULL | 확정 지급금액, CHECK > 0 |
 | payout_status | VARCHAR(20) NOT NULL | PROCESSING / COMPLETED / FAILED / REVIEW_REQUIRED |
-| processing_started_datetime | DATETIME(6) NOT NULL | Attempt start |
-| completed_datetime | DATETIME(6) NULL | Success confirmation |
-| created_datetime | DATETIME(6) NOT NULL | Initial insert |
-| updated_datetime | DATETIME(6) NOT NULL | Last change |
+| processing_started_datetime | DATETIME(6) NOT NULL | 지급 시도 시작일시 |
+| completed_datetime | DATETIME(6) NULL | 성공 확정일시 |
+| created_datetime | DATETIME(6) NOT NULL | 최초 INSERT 일시 |
+| updated_datetime | DATETIME(6) NOT NULL | 최종 변경일시 |
 
-- **Business UNIQUE:** `(customer_no,event_product_id,payout_period_key)`. Same business payout keeps one master row across approved customer-initiated attempts.
-- **FKs:** `(event_id,event_product_id)` → `event_products(event_id,event_product_id)`; `customer_no` → `customers`; debit/credit account numbers → `accounts(account_no)`.
-- **Indexes:** `(event_id,event_product_id,tran_date)`, `(tran_date,payout_status,processing_started_datetime)`, `(payout_status,processing_started_datetime)`, `(tran_uuid)`.
-- DB CHECK enforces amount positive and supported status. The schema does not validate the period-key format or legal transitions.
-- Master UUID index is **nonunique**; a UUID identifies an *attempt*, not a business idempotency key.
-- **Application-level validations not guaranteed by the schema:** `debit_account_no` must match the corresponding `event_main.event_account`; `credit_account_no` must belong to `customer_no`. Existing FKs validate account existence, not these business relationships.
-- V5 `payout_max_amount` is an **upper bound**, not the actual award. The server must determine/verify the entitlement amount and enforce `0 < payout_amount <= payout_max_amount`. **Authoritative award calculation and eligibility source remain undecided**: do not infer a fixed payout or trust a client amount.
-- `payout_period_key` is a business key to derive using the product payout cycle. DB V6 does not enforce the format. The business calendar/timezone for ONCE/MONTHLY/DAILY boundaries and `tran_date` must be agreed before implementation; this document does not silently choose UTC or KST.
-- State transition validation is an application responsibility, not enforced by the V6 status CHECK. See `ARCHITECTURE.md` for the proposed transition matrix and transaction guard conditions.
+- **업무 UNIQUE:** `(customer_no,event_product_id,payout_period_key)`. 승인된 별도 고객 재거래에서도 동일 업무 지급 건은 하나의 마스터 ROW를 유지합니다.
+- **FK:** `(event_id,event_product_id)` → `event_products(event_id,event_product_id)`; `customer_no` → `customers`; 출금/입금 계좌번호 → `accounts(account_no)`.
+- **인덱스:** `(event_id,event_product_id,tran_date)`, `(tran_date,payout_status,processing_started_datetime)`, `(payout_status,processing_started_datetime)`, `(tran_uuid)`.
+- DB CHECK는 지급금액 양수 및 허용 상태를 강제합니다. 현재 스키마는 기간키 형식이나 적법한 상태 전이를 검증하지 않습니다.
+- 지급 마스터의 UUID 인덱스는 **비고유**입니다. UUID는 *실제 지급 시도*를 구분하며 업무 멱등키가 아닙니다.
+- **스키마만으로 보장되지 않는 애플리케이션 검증:** `debit_account_no`가 해당 `event_main.event_account`와 같아야 하며, `credit_account_no`는 `customer_no`의 소유 계좌여야 합니다. 현재 FK는 계좌 존재 여부를 검증할 뿐 이러한 업무 관계까지 보장하지 않습니다.
+- V5의 `payout_max_amount`는 **지급 상한액**이며 실제 당첨금액이 아닙니다. 서버가 지급 자격에 따른 금액을 산정/검증하고 `0 < payout_amount <= payout_max_amount`를 보장해야 합니다. **당첨금액 산정의 공신력 있는 근거와 지급자격 판단 방법은 아직 결정되지 않았습니다.** 고정 지급액을 임의로 가정하거나 클라이언트 입력 금액을 신뢰하지 마세요.
+- `payout_period_key`는 상품의 지급 주기에 따라 생성해야 하는 업무키입니다. V6의 DB 제약조건은 형식을 강제하지 않습니다. ONCE/MONTHLY/DAILY 경계와 `tran_date`에 적용할 업무 달력·시간대는 구현 전에 합의해야 합니다. 이 문서는 UTC나 KST 중 하나를 임의로 결정하지 않습니다.
+- 상태 전이 검증은 V6의 상태 CHECK가 아니라 애플리케이션이 담당합니다. 제안된 상태 전이표와 트랜잭션 보호 조건은 `ARCHITECTURE.md`를 참고하세요.
 
-## 3. V7 EVENTS_PAYOUTS_HISTORY — 16 columns
+## 3. V7 EVENTS_PAYOUTS_HISTORY — 컬럼 16개
 
-| Column | Type | Meaning |
+| 컬럼 | 타입 | 의미 |
 |---|---|---|
-| payout_history_id | BIGINT AUTO_INCREMENT PK | History row |
-| tran_date | DATE NOT NULL | Business date |
-| payout_id | BIGINT NOT NULL | V6 FK |
-| attempt_no | INT UNSIGNED NOT NULL | Customer attempt number (CHECK > 0) |
-| tran_uuid | BINARY(16) NOT NULL | Attempt UUID |
-| tran_seq | INT UNSIGNED NOT NULL | Event sequence per UUID (CHECK > 0) |
+| payout_history_id | BIGINT AUTO_INCREMENT PK | 지급이력 ROW |
+| tran_date | DATE NOT NULL | 거래 업무일자 |
+| payout_id | BIGINT NOT NULL | V6 마스터 FK |
+| attempt_no | INT UNSIGNED NOT NULL | 고객 지급 시도번호(CHECK > 0) |
+| tran_uuid | BINARY(16) NOT NULL | 시도 UUID |
+| tran_seq | INT UNSIGNED NOT NULL | UUID별 상태 이벤트 순번(CHECK > 0) |
 | tran_status | VARCHAR(20) NOT NULL | PROCESSING / COMPLETED / FAILED / REVIEW_REQUIRED |
-| error_code | VARCHAR(30) NULL | Failure code |
-| error_message | VARCHAR(255) NULL | Failure detail |
-| customer_no | VARCHAR(20) NOT NULL | Snapshot of business key |
-| event_product_id | BIGINT NOT NULL | Snapshot of business key |
-| payout_period_key | VARCHAR(10) NOT NULL | Snapshot of business key |
+| error_code | VARCHAR(30) NULL | 오류코드 |
+| error_message | VARCHAR(255) NULL | 오류 상세 |
+| customer_no | VARCHAR(20) NOT NULL | 업무키 스냅샷 |
+| event_product_id | BIGINT NOT NULL | 업무키 스냅샷 |
+| payout_period_key | VARCHAR(10) NOT NULL | 업무키 스냅샷 |
 | processed_by_type | VARCHAR(20) NOT NULL | CUSTOMER / SYSTEM / OPERATOR |
-| processed_by_id | VARCHAR(64) NOT NULL | Actor ID |
-| created_datetime | DATETIME(6) NOT NULL | Insert time |
-| updated_datetime | DATETIME(6) NOT NULL | Same as created at insert |
+| processed_by_id | VARCHAR(64) NOT NULL | 처리 주체 ID |
+| created_datetime | DATETIME(6) NOT NULL | INSERT 일시 |
+| updated_datetime | DATETIME(6) NOT NULL | INSERT 시 created와 동일 |
 
-- UNIQUE **`(tran_uuid,tran_seq)`**; `tran_status` is intentionally not in this key.
+- UNIQUE **`(tran_uuid,tran_seq)`**. `tran_status`를 이 고유키에 포함하지 않는 것은 의도적인 결정입니다.
 - FK `payout_id` → `events_payouts(payout_id)`.
-- Index `(tran_date,tran_status)` and `(payout_id,attempt_no)`. No redundant history business-key index.
-- First attempt example: UUID A / attempt 1 / seq 1 PROCESSING; after failure UUID A / attempt 1 / seq 2 FAILED; **only a distinct customer request** may create UUID B / attempt 2 / seq 1 PROCESSING.
-- `account_entries.tran_seq` is *per account and date* and is unrelated to history's *per UUID* sequence.
-- `EventPayoutHistory` JPA `@Immutable` is a Hibernate-layer safeguard, not a DB write prohibition.
+- 인덱스 `(tran_date,tran_status)` 및 `(payout_id,attempt_no)`. 별도의 중복 업무키 인덱스는 두지 않습니다.
+- 최초 시도 예: UUID A / 시도 1 / 순번 1 PROCESSING → 실패 후 UUID A / 시도 1 / 순번 2 FAILED → **별도의 고객 요청에 한해** UUID B / 시도 2 / 순번 1 PROCESSING 생성 가능.
+- `account_entries.tran_seq`는 *계좌·일자별* 순번이며 지급이력의 *UUID별* 상태 이벤트 순번과 다릅니다.
+- JPA의 `EventPayoutHistory`에 선언된 `@Immutable`은 Hibernate 계층의 보호 장치이며, DB 차원의 쓰기 금지는 아닙니다.
 
-## 4. Current discrepancies / care points
+## 4. 현재 설계와 구현의 차이 및 주의사항
 
-1. V2 `accounts` physically lacks `CHECK(balance >= 0)` even though an earlier design summary included it. Java balance checks are not DB-wide enforcement. A future approved migration (V8+) would be required; **do not alter applied V2**.
-2. V4 event time CHECK is `event_start_datetime <= event_end_datetime` (allows equality).
-3. V7 FK does not by itself ensure history's copied customer/product/period equals the master. `EventPayoutHistory.fromPayout()` copies fields, but direct SQL requires caution.
-4. V7 UNIQUE does not guarantee contiguous `tran_seq`. The TX service must assign sequence under a correct locking strategy.
-5. The shared funding account is an intentional Hot Row. Account number lock ordering limits deadlock opportunities, not serialization.
-6. Application JDBC config includes `connectionTimeZone=UTC`, but this does **not** select the business calendar/date used for payout period keys. Store instants and business dates consistently only after confirming the intended Korea business-date policy.
+1. 실제 V2 `accounts`에는 이전 설계 요약에 포함되었던 `CHECK(balance >= 0)`가 없습니다. Java의 잔액 검증은 DB 전체의 제약조건과 동일하지 않습니다. 이를 추가하려면 승인된 신규 마이그레이션(V8 이상)이 필요하며 **이미 적용된 V2를 수정하면 안 됩니다**.
+2. V4의 이벤트 일시 CHECK는 `event_start_datetime <= event_end_datetime`이므로 시작과 종료 시각이 같아도 허용합니다.
+3. V7의 FK만으로는 이력에 복사한 고객·상품·기간이 마스터와 동일한지 보장할 수 없습니다. `EventPayoutHistory.fromPayout()`은 필드를 복사하지만 직접 SQL을 사용할 때는 주의가 필요합니다.
+4. V7의 UNIQUE만으로 연속된 `tran_seq` 값을 보장할 수 없습니다. TX 서비스에서 올바른 잠금 전략으로 순번을 발급해야 합니다.
+5. 공통 지급계좌는 의도적으로 감수한 Hot Row입니다. 계좌번호 순서 잠금은 데드락 가능성을 완화하지만 직렬 처리를 없애지 않습니다.
+6. 애플리케이션의 JDBC 설정에는 `connectionTimeZone=UTC`가 있지만, 이것이 지급기간키에 적용할 업무 달력·날짜를 결정하는 것은 **아닙니다**. 실제 한국 업무일 기준 정책을 확정한 다음 시점과 업무일자를 일관되게 저장해야 합니다.
 
-## 5. Flyway discipline and read-only verification
+## 5. Flyway 관리 원칙과 읽기 전용 확인
 
-**Never edit V1–V7 migrations after application**; V6 checksum mismatch previously required restoring the original. Do not repair metadata to conceal drift. New approved schema changes require new V8+ scripts.
+**DB에 적용된 V1–V7 마이그레이션은 수정하지 마세요.** 과거 V6의 체크섬 불일치는 원래 파일을 복원하여 해결했습니다. 이력 차이를 숨기기 위해 메타데이터를 `repair`하지 마세요. 승인된 스키마 변경은 V8 이상 신규 SQL로 작성해야 합니다.
 
 ```sql
 SELECT installed_rank, version, description, script, checksum, success
@@ -94,4 +94,4 @@ SHOW CREATE TABLE events_payouts;
 SHOW CREATE TABLE events_payouts_history;
 ```
 
-The SQL above inspects current DB schema; it does not change it. Keep `DB_USERNAME` and `DB_PASSWORD` out of documentation and logs.
+위 SQL은 현재 DB 스키마를 조회할 뿐 변경하지 않습니다. `DB_USERNAME`과 `DB_PASSWORD` 값을 문서나 로그에 노출하지 마세요.
