@@ -1,64 +1,66 @@
-# Codex instructions — Event Payout System
+# Codex 지침 — Event Payout System
 
-> Scope: this repository. These instructions govern AI implementation and review; they are **not** permission to revise economic/financial policy or push changes without authorization.
+> 적용 범위: 이 저장소. 이 지침은 AI의 구현 및 검토 작업에 적용되며, 재무·금융 정책을 변경하거나 승인 없이 변경사항을 Push할 권한을 부여하지 **않습니다**.
 
-## Project background
+## 프로젝트 배경
 
 - Java 21, Spring Boot 4.1.2, Gradle, MySQL 8.4/InnoDB, JPA, Flyway V1–V7, JUnit.
-- First read `ARCHITECTURE.md`, `DATABASE.md`, `HANDOFF.md`, related migrations and actual Java code. Do not treat documentation as proof that a planned feature has been implemented.
-- Existing `DepositTransferService.transfer(TransferCommand)`: account-number ordered pessimistic row locks, balance debit/credit and two ACCOUNT_ENTRIES; Spring `@Transactional(isolation = READ_COMMITTED)`, standard `REQUIRED` propagation.
-- **GitHub PR #2 removed `DepositTransferRetryService` and `DepositTransferRetryServiceTest`. Do not recreate or reference them.**
+- 먼저 `ARCHITECTURE.md`, `DATABASE.md`, `HANDOFF.md`, 관련 마이그레이션과 실제 Java 코드를 읽으세요. 문서에 계획된 기능이 실제로 구현되었다고 간주하지 마세요.
+- 기존 `DepositTransferService.transfer(TransferCommand)`: 계좌번호 순서에 따른 비관적 행 잠금, 출금·입금 잔액 변경 및 ACCOUNT_ENTRIES 2건 기록. Spring `@Transactional(isolation = READ_COMMITTED)`, 기본 전파속성 `REQUIRED` 사용.
+- **GitHub PR #2에서 `DepositTransferRetryService`와 `DepositTransferRetryServiceTest`를 삭제했습니다. 두 클래스를 다시 만들거나 참조하지 마세요.**
 
-## Mandatory invariants and prohibited behaviors
+## 필수 불변조건 및 금지사항
 
-1. Business idempotency is DB UNIQUE `(customer_no,event_product_id,payout_period_key)`. A preliminary SELECT alone is not sufficient to guarantee uniqueness under concurrency.
-2. TX1 independently commits PROCESSING master + seq 1 PROCESSING history. TX2 transfer balances + DEBIT/CREDIT entries + COMPLETED master + COMPLETED history share **one physical DB transaction**. TX3 is a **separate transaction** that only records proven rolled-back failures.
-3. **Never automatically retry the same TX2/transfer after a deadlock.** No retry loop, `@Retryable`, backoff, or alternate wrapper. Confirmed MySQL deadlock (typically error 1213/SQLSTATE 40001) → TX2 full rollback → TX3 FAILED; a fresh *customer-initiated* request may start another UUID/attempt only after confirmed FAILED/nonpayment.
-4. **Uncertain COMMIT outcomes** (e.g., connection lost near COMMIT) cannot be assumed FAILED or retried. Reconcile UUID, paired account entries, account/amount/date evidence; if inconclusive set REVIEW_REQUIRED. **Do not retransfer** during reconciliation.
-5. Distinguish deadlock 1213 from lock wait timeout 1205, which may roll back a statement rather than the entire DB transaction. Only finalize TX3 once TX2 transaction termination and full rollback are proven.
-6. Use existing consistent account-number lock order. A shared funding account Hot Row remains a known concurrency bottleneck.
-7. `events_payouts_history` is append-only. `attempt_no` counts newly initiated customer payment attempts; history `tran_seq` counts status events for one UUID; `account_entries.tran_seq` counts entries per account/date.
-8. Do not mutate customer, product, business period, fixed payout amount, debit/credit accounts between attempts for one payout. The master stays one row.
-9. `event_main.event_amount` is informational, not an atomic decrementable budget counter. Do not silently implement budget reservations.
-10. Do not edit already applied Flyway V1–V7, run Flyway `repair`/`clean`, drop tables, force-push, erase tests, change permissions, or add schema migrations without explicit scope approval.
-11. No unauthorized Redis, Kafka, cloud deployment, queues, accounting redesign, new frameworks or unrelated refactors.
-12. Do not reveal secret values or include .env files in diffs. `@Immutable` is not SQL-level immutable storage.
-13. **TX1 unknown COMMIT result is also an idempotency hazard:** on lost acknowledgment, look up the existing master by business key and verify UUID / initial history before deciding whether the claim succeeded. Do not blindly insert again or automatically start TX2; keep unresolved cases pending reconciliation.
-14. Enforce the state transition matrix in `ARCHITECTURE.md`. In particular COMPLETED is terminal for ordinary customer requests, FAILED → PROCESSING needs verified nonpayment + new UUID/attempt, and REVIEW_REQUIRED cannot trigger automated customer repayment.
-15. Server-side validation must compare the payout debit account to the event funding account and verify recipient account ownership. `payout_max_amount` is a cap, not a fixed award. Do not trust a client-supplied amount or period key without an approved server-side entitlement rule. **Payout amount source/formula, business-date timezone and period cutoff remain open decisions**; request a decision in plan-only work, do not invent one.
-16. Do not classify every caught `RuntimeException` as a confirmed TX2 rollback; differentiate TX1 uncertain COMMIT, TX2 confirmed full rollback, and TX2 uncertain COMMIT outcome. Only call TX3 after the outer transaction has fully exited and nonpayment is established.
+1. 업무 멱등성은 DB UNIQUE `(customer_no,event_product_id,payout_period_key)`로 보장합니다. 사전 SELECT만으로는 동시성 상황에서 고유성을 보장할 수 없습니다.
+2. TX1은 PROCESSING 지급 마스터와 순번 1의 PROCESSING 이력을 독립적으로 COMMIT합니다. TX2는 계좌 잔액 이체 + DEBIT/CREDIT 거래내역 + COMPLETED 마스터 + COMPLETED 이력을 **하나의 물리적 DB 트랜잭션**에서 처리합니다. TX3는 전체 롤백이 확인된 실패만 기록하는 **별도 트랜잭션**입니다.
+3. **데드락 발생 후 동일 TX2/이체를 자동 재시도하지 마세요.** 재시도 반복문, `@Retryable`, 백오프 또는 다른 래퍼 서비스를 사용하지 마세요. MySQL 데드락(일반적으로 오류코드 1213/SQLSTATE 40001)이 확정되면 TX2 전체 ROLLBACK → TX3 FAILED로 처리합니다. 별도의 *고객 재요청*은 FAILED 및 미지급이 확정된 후에만 새로운 UUID/시도번호로 시작할 수 있습니다.
+4. **COMMIT 결과가 불명확한 경우**(예: COMMIT 전후 연결 단절) FAILED로 단정하거나 재시도해서는 안 됩니다. UUID, 출금·입금 거래내역 쌍, 계좌·금액·거래일자 근거를 대사하고, 결론을 내릴 수 없으면 REVIEW_REQUIRED로 관리합니다. 대사 과정에서는 **재이체하지 마세요.**
+5. 데드락 1213과 잠금 대기 시간 초과 1205를 구분하세요. 후자는 트랜잭션 전체가 아니라 해당 SQL 문만 롤백될 수 있습니다. TX2 트랜잭션 종료와 전체 ROLLBACK이 확인된 경우에만 TX3에서 실패를 확정하세요.
+6. 기존의 일관된 계좌번호 순서 잠금을 사용하세요. 공통 지급계좌의 Hot Row는 현재 구조의 알려진 동시성 병목입니다.
+7. `events_payouts_history`는 INSERT 전용입니다. `attempt_no`는 고객이 새로 시작한 지급 시도 횟수이고, 이력의 `tran_seq`는 동일 UUID 내 상태 이벤트 순번입니다. `account_entries.tran_seq`는 계좌·일자별 거래순번입니다.
+8. 같은 지급 건의 시도 간에 고객, 상품, 지급기간, 확정 지급금액, 출금·입금 계좌를 변경하지 마세요. 지급 마스터는 하나의 ROW를 유지합니다.
+9. `event_main.event_amount`는 참고 정보이며, 원자적으로 차감하는 예산 카운터가 아닙니다. 예산 예약 기능을 임의로 구현하지 마세요.
+10. 이미 적용한 Flyway V1–V7을 수정하거나 Flyway `repair`/`clean` 실행, 테이블 삭제, 강제 Push, 테스트 삭제, 권한 변경 또는 명시적 범위 승인 없는 신규 스키마 마이그레이션을 수행하지 마세요.
+11. 승인되지 않은 Redis, Kafka, 클라우드 배포, 큐, 회계 구조 재설계, 신규 프레임워크 또는 관련 없는 리팩터링을 추가하지 마세요.
+12. 비밀값을 노출하거나 .env 파일을 Diff에 포함하지 마세요. `@Immutable`은 SQL 차원의 불변 저장을 의미하지 않습니다.
+13. **TX1의 COMMIT 결과 불명확성도 멱등성 위험입니다.** 응답 유실 시 선점 성공 여부를 판단하기 전에 업무키로 기존 마스터를 조회하고 UUID/최초 이력을 검증하세요. 무조건 다시 INSERT하거나 TX2를 자동 시작하지 말고, 결론이 나지 않으면 대사 대기 상태로 두세요.
+14. `ARCHITECTURE.md`의 상태 전이표를 준수하세요. 특히 COMPLETED는 일반 고객 요청에 대해 최종 상태이며, FAILED → PROCESSING에는 미지급 확인 + 새 UUID/시도번호가 필요합니다. REVIEW_REQUIRED에서 고객의 자동 재지급이 시작되면 안 됩니다.
+15. 서버에서 지급 출금계좌가 해당 이벤트의 지급계좌와 일치하는지, 수취계좌가 해당 고객에게 속하는지 검증해야 합니다. `payout_max_amount`는 실제 확정 지급액이 아니라 상한액입니다. 승인된 서버 측 지급 자격 규칙 없이 클라이언트가 제공한 금액이나 기간키를 신뢰하지 마세요. **지급금액의 근거·산식, 업무일 기준 시간대 및 기간 경계는 미확정 사항입니다.** Plan-only 작업에서 결정을 요청하고 임의로 정하지 마세요.
+16. 포착한 모든 `RuntimeException`을 TX2 전체 ROLLBACK 확정으로 분류하지 마세요. TX1 COMMIT 결과 불명확, TX2 전체 ROLLBACK 확정, TX2 COMMIT 결과 불명확을 구분해야 합니다. 외부 트랜잭션이 완전히 종료되고 미지급이 확인된 뒤에만 TX3를 호출하세요.
 
-## Working process
+## 작업 절차
 
-1. **Read source and prepare plan:** state goal, exact files, transaction boundaries, concurrency races, rollback/unknown-outcome distinctions, and test acceptance criteria. Seek approval if changing financial policy, schema, status model, or lock order.
-2. **Implement one vertical slice on a feature branch:** first TX1, then TX2, then TX3; leave Step 8 reconciliation as a separate milestone but do not misclassify uncertain outcomes in Step 7.
-3. **Run tests, do not invent PASS:** execute focused and full Gradle tests with actual stdout/stderr and document whether MySQL was reachable. The user's local MySQL uses 127.0.0.1:3307; do not pretend an isolated environment has this DB.
-4. **Review Git diff:** analyze double payment, lost/partial commit, Spring proxy/self-invocation, transaction propagation/isolation, lock order, UUID/state transitions and Flyway checksum integrity.
-5. **Report before PR merge:** changed files, behavior, test evidence, failing/blocked tests, design decisions and residual risks. Do not commit/push/merge unless explicitly authorized for the task.
+1. **소스 확인 및 계획 수립:** 목표, 정확한 변경 파일, 트랜잭션 경계, 동시성 경합, ROLLBACK 확정과 결과 불명확의 구분, 테스트 합격 기준을 제시하세요. 금융 정책, 스키마, 상태 모델 또는 잠금 순서를 변경하려면 승인을 요청하세요.
+2. **기능을 작은 단위로 개발 브랜치에 구현:** TX1 → TX2 → TX3 순으로 진행합니다. Step 8 대사는 별도 마일스톤으로 남기되, Step 7에서 결과 불명확 사례를 잘못 분류해서는 안 됩니다.
+3. **테스트 실행 및 PASS 허위 주장 금지:** 관련 테스트와 Gradle 전체 테스트를 실제로 실행하고 stdout/stderr 및 MySQL 연결 가능 여부를 기록하세요. 사용자 로컬 MySQL은 127.0.0.1:3307이지만, 격리된 실행 환경에서 해당 DB에 접근할 수 있다고 가정하지 마세요.
+4. **Git Diff 검토:** 중복 지급, COMMIT 유실·부분 COMMIT, Spring 프록시/자기 호출, 트랜잭션 전파속성/격리수준, 잠금 순서, UUID/상태 전이, Flyway 체크섬 무결성을 분석하세요.
+5. **PR 병합 전 보고:** 변경 파일, 동작, 테스트 증거, 실패하거나 실행할 수 없었던 테스트, 설계 결정 및 남은 위험을 보고하세요. 해당 작업에 명시적으로 승인되지 않았다면 Commit/Push/Merge하지 마세요.
 
-## Required failure and concurrency tests
+## 필수 오류 및 동시성 테스트
 
-- TX1 durable PROCESSING row and first history survive forced TX2 rollback.
-- TX2 successful COMMIT is atomic across source/recipient balances, two `account_entries`, COMPLETED master and history.
-- No partial writes after error or deadlock, no implicit re-execution of TX2, and FAILED only when full rollback is known.
-- Concurrent same-business-key payout requests produce at most one successful payment.
-- A confirmed FAILED/customer re-request creates a new UUID and attempt number without destroying previous history.
-- TX1 COMMIT acknowledgment lost: inspect business key / existing master and history, do not duplicate the claim or issue an unverified TX2.
-- TX2 COMMIT acknowledgment lost: do not issue another transfer and do not immediately finalize FAILED.
-- State transition tests including prohibited COMPLETED → FAILED/PROCESSING and REVIEW_REQUIRED → customer retry.
-- Reject tampered payout amount, over-cap payments, a recipient account owned by a different customer, mismatched event funding account, and malformed period key; test period rollover after business timezone policy is chosen.
-- Live TX2 versus reconciliation must not incorrectly finalize failure.
-- Run preexisting deposit-transfer regression tests as well as new payout tests.
+- TX2 강제 ROLLBACK 후에도 TX1의 PROCESSING 마스터 ROW와 최초 이력이 유지되는지 확인합니다.
+- TX2 정상 COMMIT 시 출금·입금 잔액, `account_entries` 2건, COMPLETED 마스터 및 이력이 원자적으로 반영되는지 확인합니다.
+- 오류 또는 데드락 이후 부분 변경이 남지 않고 TX2가 암묵적으로 재실행되지 않으며, 전체 ROLLBACK을 확인한 경우에만 FAILED로 확정하는지 검증합니다.
+- 동일 업무키의 동시 지급 요청에서 성공한 지급은 최대 1건인지 검증합니다.
+- FAILED 확정 후 고객이 다시 요청하면 과거 이력을 보존하면서 새 UUID와 시도번호가 생성되는지 검증합니다.
+- TX1 COMMIT 응답 유실 시 업무키/기존 마스터 및 이력을 확인하고, 중복 선점 또는 검증되지 않은 TX2 실행을 하지 않는지 검증합니다.
+- TX2 COMMIT 응답 유실 시 다시 이체하거나 즉시 FAILED로 확정하지 않는지 검증합니다.
+- 금지된 COMPLETED → FAILED/PROCESSING 및 REVIEW_REQUIRED → 고객 재시도를 포함한 상태 전이 테스트를 수행합니다.
+- 변조된 지급금액, 상한 초과 금액, 다른 고객 소유의 수취계좌, 이벤트 지급계좌와 불일치하는 출금계좌, 잘못된 기간키를 거부하는지 검증합니다. 업무 시간대 정책 확정 후 기간 경계 변경 시점도 테스트합니다.
+- 진행 중인 TX2와 대사가 충돌하더라도 잘못 실패로 확정하지 않는지 검증합니다.
+- 신규 지급 테스트뿐 아니라 기존 수신 이체 회귀 테스트도 실행합니다.
 
-## Local verification commands
+## 로컬 검증 명령어
 
-Windows PowerShell (Gradle Wrapper):
+Windows PowerShell(Gradle Wrapper):
+
 ```powershell
 .\gradlew.bat test
 .\gradlew.bat test --tests "com.portfolio.payout.deposit.service.DepositTransferServiceIntegrationTest"
 ```
-`test` runs the test task; `--tests` filters to specified test classes/methods. The referenced integration test **actually exists** and uses `@ActiveProfiles("local")`; do not assume its local configuration is supplied in an isolated Codex environment. Actual integration tests need reachable MySQL, a suitable local profile, and configured `DB_USERNAME`/`DB_PASSWORD` environment variables. Report skipped/blocked tests as such, never PASS.
 
-## Response format
+`test`는 테스트 작업을 실행하고 `--tests`는 지정한 테스트 클래스/메서드만 실행하도록 필터링합니다. 위에 명시한 통합 테스트는 **실제로 존재**하며 `@ActiveProfiles("local")`을 사용합니다. 격리된 Codex 환경에서 해당 로컬 설정이 제공된다고 가정하지 마세요. 통합 테스트에는 연결 가능한 MySQL, 적절한 local 프로파일 및 `DB_USERNAME`/`DB_PASSWORD` 환경변수가 필요합니다. 실행하지 못하거나 차단된 테스트는 해당 상태 그대로 보고하고 PASS로 표기하지 마세요.
 
-Report: **(1) goal and summary, (2) files changed, (3) transaction and money invariants verified, (4) exact executed tests and results, (5) risks/unknowns, (6) next work requiring human approval.**
+## 응답 형식
+
+다음 사항을 보고하세요: **(1) 목표와 요약, (2) 변경 파일, (3) 검증한 트랜잭션 및 금융 정합성 불변조건, (4) 실제 실행한 테스트와 결과, (5) 위험·불확실성, (6) 개발자 승인이 필요한 다음 작업.**
