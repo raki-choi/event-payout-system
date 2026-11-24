@@ -45,7 +45,7 @@ public class EventPayout {
     @Column(name = "tran_uuid", nullable = false, columnDefinition = "BINARY(16)")
     private UUID tranUuid;
 
-    @Column(name = "tran_date", nullable = false)
+    @Column(name = "tran_date", nullable = false, updatable = false)
     private LocalDate tranDate;
 
     @Column(name = "payout_amount", nullable = false, updatable = false)

@@ -15,6 +15,9 @@ public interface AccountRepository
 
     List<Account> findByCustomerNo(String customerNo);
 
+    @Query("select a.accountNo from Account a where a.accountNo = :accountNo")
+    Optional<String> findStoredAccountNo(@Param("accountNo") String accountNo);
+
     /* @Lock(LockModeType.PESSIMISTIC_WRITE)
      * JPA가 제공하는 비관적 쓰기 잠금
      * 오라클 SELECT FOR UPDATE에 대응됨 */
