@@ -51,6 +51,14 @@
 4. 검토하기 쉬운 작은 PR 단위로 TX1 선점 영속화 → TX2 원자적 이체/완료 → TX3 확정 실패 → Step 8 대사 → 동시성·장애 회귀 테스트 순서로 구현합니다.
 5. 실제 테스트 실행 출력과 건수, Git Diff 위험 분석, Codex와 개발자의 의사결정 이력, 미해결 예외사항을 기록합니다. 개발자 검토 이후에만 병합합니다.
 
+### Step 7·8 추가 검증 — 그룹별 채번 (2026-11-24 승인)
+
+- `ARCHITECTURE.md`의 2.1절과 `AGENTS.md`의 그룹별 채번 규칙을 참조한다. 기존 수신 이체는 계좌 잠금 후 MAX + 1을 사용한다. 지급 시도번호 및 UUID별 상태순번은 지급 마스터 잠금 후 최신 상태·UUID·채번값을 확인해야 한다. 최초 지급은 업무 UNIQUE 선점과 최초 이력을 함께 기록한다.
+- Step 7: FAILED 마스터 동시 재요청 시 하나의 새 시도만 선점하고 같은 ATTEMPT_NO가 여러 UUID에 부여되지 않는지 검증한다. TX2/TX3 경합 시 UUID별 TRAN_SEQ 중복과 잘못된 상태 전이 및 이전 시도의 지연 처리를 방지한다.
+- Step 7: TX2 외부 물리 트랜잭션의 READ_COMMITTED 및 잠금 후 최신 MAX 조회를 검증하고, 기존 수신 동시 이체 테스트 `concurrentTransfersKeepBalanceAndSequence()`를 회귀 실행한다.
+- Step 8: TX2와 대사 경합 시 잘못된 실패 확정 및 중복 이력·새 시도 오염이 발생하지 않는지 검증한다. 대사 재이체 금지 정책을 유지한다.
+- 실제 MySQL 독립 트랜잭션의 동시 실행 결과를 기록한다. 이번 변경은 문서 보완이며 Java/Flyway/테스트 코드 변경이나 테스트 통과를 의미하지 않는다. 기존 A안 및 미확정 업무 규칙은 그대로 유지한다.
+
 ## 새로운 ChatGPT 세션에서 사용할 권장 프롬프트
 
 > 금융권 백엔드 포트폴리오 `raki-choi/event-payout-system` 작업을 이어가겠습니다. 연결된 GitHub를 사용하여 최신 `main`을 확인하고 루트의 `AGENTS.md`, `ARCHITECTURE.md`, `DATABASE.md`, `HANDOFF.md`와 실제 V1–V7 SQL, `DepositTransferService`, 지급 Entity/Repository, 테스트 코드를 읽으세요. 연결된 비공개 Notion에서 “Event Payout System — A안 아키텍처·원장·트랜잭션 설계 기준서 v1.0”을 검색하여 설계 근거를 확인하세요. PR #2에서 자동 재시도를 명시적으로 제거했으므로 재구현하지 마세요. 먼저 **Plan-only**로 Step 7 TX1/TX2/TX3 설계안을 작성하고 코드는 수정하지 마세요. TX1 독립 COMMIT, TX2 단일 원자적 트랜잭션, 확정 ROLLBACK에 한정한 TX3, COMMIT 결과 불명확 시 대사를 유지하세요. 문서와 코드의 차이 및 구체적인 통합 테스트 매트릭스를 제시하세요.

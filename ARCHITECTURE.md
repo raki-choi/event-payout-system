@@ -25,6 +25,22 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 8. 고객 재거래는 **확정 FAILED 및 미지급 검증 후** 새 UUID와 증가한 `attempt_no`로 같은 지급 마스터 ROW에서 수행. 금액·출금계좌·입금계좌·업무기간 등 경제적 입력은 임의 변경 금지.
 9. REVIEW_REQUIRED에서 고객 자동 재거래 금지. 처리 중인 TX2를 대사 작업이 오류로 오판하지 않도록 마스터 잠금과 상태를 재확인한다.
 
+### 2.1 그룹별 채번 및 동시성 제어 (2026-11-24 승인)
+
+그룹별 MAX + 1은 동시 요청이 같은 최댓값을 읽으면 중복 채번될 수 있다. 일반화된 실무 로그 적재 실패 사례에서 얻은 교훈을 적용하며, 기존 A안의 업무 순번 의미와 스키마를 유지한다.
+
+| 채번 대상 | 그룹 범위 | 배타적 잠금 대상 |
+| --- | --- | --- |
+| `account_entries.tran_seq` | `account_no, tran_date` | 해당 `accounts` ROW |
+| `events_payouts_history.attempt_no` | `payout_id` | 해당 `events_payouts` ROW |
+| `events_payouts_history.tran_seq` | `tran_uuid` | 해당 `events_payouts` ROW |
+
+- 모든 작성 경로에서 공통 부모 ROW를 먼저 잠근 뒤 최신 상태·UUID·업무 조건을 재검증하고, 최신 MAX 조회 → 채번 → INSERT를 동일 물리 DB 트랜잭션에서 수행한다. 잠금은 COMMIT/ROLLBACK까지 유지한다. 마스터가 없는 최초 요청은 기존 업무 UNIQUE로 선점하고 최초 이력(시도번호 1, 상태순번 1)을 함께 기록한다.
+- 현재 `DepositTransferService`는 계좌번호 오름차순 잠금 후 `findMaxTranSeq`와 `Math.addExact(maxSeq, 1)`을 수행하며 `AccountRepository`는 `PESSIMISTIC_WRITE`를 사용한다. 모든 작성 경로의 잠금 준수와 최신 조회가 보호의 전제다. 기존 동시 이체 테스트는 존재하지만 이번 문서 검토에서 재실행하지 않았다.
+- TX1 재거래는 마스터를 잠근 뒤 FAILED 및 미지급을 재검증하고 새 UUID와 증가한 ATTEMPT_NO를 발급한다. 서로 다른 UUID가 같은 시도번호를 가져도 UNIQUE `(tran_uuid,tran_seq)`는 이를 차단하지 못한다. TX2/TX3/Step 8 대사는 같은 마스터 잠금 후 현재 UUID와 상태를 다시 확인하고 허용된 상태 전이에만 다음 TRAN_SEQ를 발급한다. 이전 시도의 지연된 처리가 새 시도를 변경하지 않도록 한다.
+- 잠금 획득 이후 직전 커밋을 반영하는 데이터 가시성이 필요하다. TX2 외부 물리 트랜잭션에서 READ_COMMITTED를 명시하고 검증한다. 내부 `REQUIRED` 서비스의 격리수준 선언이 외부 트랜잭션을 변경하지 않는다. TX1/TX3/대사에도 같은 최신 조회 원칙을 적용한다.
+- UNIQUE는 최종 방어선이며 잠금과 상태 재검증을 대체하지 않는다. 그룹별 순번 의미를 유지하기 위해 공통 Sequence나 신규 채번 테이블을 도입하지 않는다. 동일 그룹 직렬화와 기존 공통 지급계좌 Hot Row 경합은 감수·측정한다. 기존 마스터 → 계좌번호 오름차순 잠금 순서, TX 경계, 자동 재시도 및 대사 재이체 금지 정책은 유지한다.
+
 ## 3. 예정 트랜잭션 흐름
 
 **TX1 — 선점 (PLANNED)**
@@ -95,6 +111,8 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - COMMIT 결과 불명확 시 재이체·성급한 FAILED 확정 없음.
 - 계좌 잠금 경합·Hot Row에 대한 실제 TPS, p95, DB 잠금 대기 측정은 별도 검증.
 - 기존 수신 이체 회귀 테스트 유지 및 전체 Gradle 테스트 실제 실행 로그 확보.
+
+- 그룹별 채번: 동일 계좌·일자 동시 이체 시 순번 중복 없음, FAILED 동시 재요청 시 하나의 새 시도만 선점 및 ATTEMPT_NO 중복 없음, TX2/TX3/대사 경합 시 UUID별 TRAN_SEQ 중복 및 잘못된 상태 전이 없음. 이전 UUID의 지연 처리 방지, 외부 TX2 격리수준·최신 MAX 조회도 실제 MySQL 통합 테스트로 확인한다(Step 8 대사 테스트는 해당 단계에서 수행).
 
 ## 6. 설계와 구현의 차이
 
