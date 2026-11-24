@@ -14,6 +14,9 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+/**
+ * 테스트 트랜잭션에서 JDBC로 작성한 고객 원장을 JPA로 조회해 고객 식별자와 상태 매핑을 확인한다.
+ */
 @SpringBootTest
 @Transactional
 class CustomerRepositoryIntegrationTest {
@@ -24,6 +27,13 @@ class CustomerRepositoryIntegrationTest {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
+    /**
+     * <p><strong>목적</strong> 고객번호 PK로 등록 고객과 상태를 읽는지 검증한다.</p>
+     * <p><strong>검증 배경</strong> 지급 자격 판단은 고객번호와 원장 상태의 정확한 매핑에 의존한다.</p>
+     * <p><strong>사전 조건</strong> 무작위 고객번호의 ACTIVE 고객을 JDBC로 삽입한다.</p>
+     * <p><strong>기대 결과</strong> JPA로 얻은 고객번호가 입력과 같고 상태는 ACTIVE다.</p>
+     * <p><strong>정합성 위험</strong> 고객을 잘못 식별하거나 상태를 오인하면 지급 자격을 잘못 판단할 수 있다.</p>
+     */
     @Test
     void findCustomerByCustomerNo() {
 

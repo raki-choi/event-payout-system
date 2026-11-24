@@ -22,6 +22,10 @@ import java.sql.SQLException;
 
 import static org.assertj.core.api.Assertions.*;
 
+/**
+ * MySQL에서 기존 수신 이체의 잔액·계좌원장 원자성, UUID 중복 거부, 계좌 잠금과 동시 순번을 검증한다. 데드락 항목은 SQL 잠금 동작 자체를
+ * 관찰한다.
+ */
 @SpringBootTest
 @ActiveProfiles("local")
 class DepositTransferServiceIntegrationTest {
@@ -159,14 +163,23 @@ class DepositTransferServiceIntegrationTest {
         );
     }
 
-    // TEST 1. 정상 이체 및 COMMIT
+    /**
+     * <p><strong>목적</strong> 정상 이체의 잔액과 같은 UUID의 원장 행 두 건을 서비스 호출 종료 후 조회한다.</p>
+     * <p><strong>검증 배경</strong> 거래 요청의 금액 변화와 대사에 쓰이는 원장 식별자를 함께 확인해야 한다.</p>
+     * <p><strong>사전 조건</strong> 잔액 100,000원과 50,000원의 두 계좌 사이에 새 UUID로 10,000원을 보낸다.</p>
+     * <p><strong>기대 결과</strong> JDBC 재조회에서 잔액은 90,000원과 60,000원이고 원장 두 건 모두 요청 UUID를 갖는다.</p>
+     * <p><strong>정합성 위험</strong> 한쪽 잔액만 반영되거나 UUID가 다르면 원장과 자금 이동이 일치하지 않을 수 있다.</p>
+     */
     @Test
     void transferSuccessfully() {
 
+        // Given. 새 UUID로 두 계좌의 잔액 변동과 원장 두 건을 연결한다.
         UUID uuid = UUID.randomUUID();
 
+        // When. 상위 테스트 트랜잭션 없이 이체 서비스를 호출해 서비스 경계를 종료한다.
         transferService.transfer(command(uuid, 10_000L));
 
+        // Then. 서비스 반환 뒤 JDBC에서 커밋된 양쪽 잔액과 UUID별 원장 건수를 읽는다.
         assertThat(balanceOf(fromAccountNo))
                 .isEqualTo(90_000L);
 
@@ -191,7 +204,13 @@ class DepositTransferServiceIntegrationTest {
         assertThat(uuidEntries).isEqualTo(2L);
     }
 
-    // TEST 2. 잔액 부족
+    /**
+     * <p><strong>목적</strong> 잔액을 초과하는 이체가 계좌와 원장에 반영되지 않는지 검증한다.</p>
+     * <p><strong>검증 배경</strong> 지급 가능 잔액을 넘는 출금은 자금 부족을 원장에 반영하기 전에 차단해야 한다.</p>
+     * <p><strong>사전 조건</strong> 출금 잔액 100,000원에서 150,000원을 보내도록 요청한다.</p>
+     * <p><strong>기대 결과</strong> IllegalStateException이 발생하고 잔액은 100,000원과 50,000원, 원장은 0건이다.</p>
+     * <p><strong>정합성 위험</strong> 거부된 거래의 일부만 남거나 출금 한도가 무너질 수 있다.</p>
+     */
     @Test
     void rejectInsufficientBalance() {
 
@@ -210,7 +229,13 @@ class DepositTransferServiceIntegrationTest {
         assertThat(entryCount()).isZero();
     }
 
-    // TEST 3. 입금계좌 비활성
+    /**
+     * <p><strong>목적</strong> 수취계좌 비활성 오류가 두 계좌와 원장의 부분 반영을 막는지 확인한다.</p>
+     * <p><strong>검증 배경</strong> 출금 처리 뒤 수취 검증에서 실패해도 고객 잔액이 감소한 채로 남으면 안 된다.</p>
+     * <p><strong>사전 조건</strong> 입금계좌를 SUSPENDED로 바꾸고 10,000원 이체를 호출한다.</p>
+     * <p><strong>기대 결과</strong> IllegalStateException 뒤 잔액 두 건이 초기값이고 원장 행은 없다.</p>
+     * <p><strong>정합성 위험</strong> 출금만 기록되면 실제 수취인에게 도달하지 않은 금액만큼 잔액이 줄 수 있다.</p>
+     */
     @Test
     void rollbackWhenReceivingAccountInactive() {
 
@@ -235,7 +260,13 @@ class DepositTransferServiceIntegrationTest {
         assertThat(entryCount()).isZero();
     }
 
-    // TEST 4. 동일 UUID 재요청
+    /**
+     * <p><strong>목적</strong> 같은 UUID의 두 번째 이체 호출이 거절되는지 확인한다.</p>
+     * <p><strong>검증 배경</strong> 응답을 받지 못한 호출이 재전달돼도 이미 기록된 거래를 다시 반영하면 안 된다.</p>
+     * <p><strong>사전 조건</strong> 첫 10,000원 이체가 끝난 뒤 동일 UUID와 금액으로 다시 호출한다.</p>
+     * <p><strong>기대 결과</strong> 두 번째 호출에서 IllegalStateException이 발생하고 첫 거래의 잔액과 원장 2건만 남는다.</p>
+     * <p><strong>정합성 위험</strong> 동일 거래가 이중 출금·입금될 수 있다. 이 사례는 순차 재호출을 검증한다.</p>
+     */
     @Test
     void rejectDuplicateTransactionUuid() {
 
@@ -256,7 +287,13 @@ class DepositTransferServiceIntegrationTest {
         assertThat(entryCount()).isEqualTo(2L);
     }
 
-    // TEST 5. 반복 이체 시 TRAN_SEQ 증가
+    /**
+     * <p><strong>목적</strong> 같은 계좌·업무일에 연속 이체할 때 계좌별 순번이 증가하는지 확인한다.</p>
+     * <p><strong>검증 배경</strong> 같은 날짜의 거래를 순서대로 구별해야 잔액 변경을 대사할 수 있다.</p>
+     * <p><strong>사전 조건</strong> 같은 두 계좌에서 동일 업무일에 서로 다른 UUID로 10,000원을 두 차례 이체한다.</p>
+     * <p><strong>기대 결과</strong> 양쪽 계좌의 순번은 각각 1, 2이고 잔액은 80,000원과 70,000원이다.</p>
+     * <p><strong>정합성 위험</strong> 중복 또는 누락된 순번으로 원장 시계열이 깨질 수 있다.</p>
+     */
     @Test
     void incrementTranSeqPerAccountAndDate() {
 
@@ -303,10 +340,19 @@ class DepositTransferServiceIntegrationTest {
         );
     }
 
-    // TEST 6. SQL Flush 이후 강제 ROLLBACK
+    /**
+     * <p><strong>목적</strong> SQL flush 후에도 외부 트랜잭션이 기존 이체 전체를 롤백할 수 있는지 확인한다.</p>
+     * <p><strong>검증 배경</strong> REQUIRED 이체가 외부 트랜잭션의 물리 경계에 참여해야 이후 단계 오류로 잔액과 원장을 함께 원복할 수
+     * 있다.</p>
+     * <p><strong>사전 조건</strong> READ_COMMITTED TransactionTemplate에서 이체 호출 직후 같은 트랜잭션의 잔액 변경과 원장 두
+     * 건을 읽고 예외를 던진다.</p>
+     * <p><strong>기대 결과</strong> 경계 종료 후 원래 잔액 두 건과 원장 0건을 확인한다.</p>
+     * <p><strong>정합성 위험</strong> flush를 COMMIT으로 오인하거나 이체가 독립 커밋하면 외부 실패에도 돈이 움직인 상태가 남을 수 있다.</p>
+     */
     @Test
     void rollbackAfterSqlFlush() {
 
+        // Given. 외부 READ_COMMITTED 트랜잭션을 준비한다.
         TransactionTemplate transaction = new TransactionTemplate(transactionManager);
 
         transaction.setIsolationLevel(
@@ -316,6 +362,7 @@ class DepositTransferServiceIntegrationTest {
         assertThatThrownBy(() ->
                 transaction.executeWithoutResult(status -> {
 
+                    // When. REQUIRED 이체가 외부 경계에 참여한 상태에서 원장 SQL을 flush한다.
                     transferService.transfer(
                             command(UUID.randomUUID(), 10_000L)
                     );
@@ -336,7 +383,7 @@ class DepositTransferServiceIntegrationTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("FORCED_ROLLBACK");
 
-        // 외부 트랜잭션 롤백 이후 확인
+        // Then. 강제 예외로 외부 경계가 끝난 뒤 두 잔액과 원장 건수를 다시 읽는다.
         assertThat(balanceOf(fromAccountNo))
                 .isEqualTo(100_000L);
 
@@ -347,9 +394,18 @@ class DepositTransferServiceIntegrationTest {
     }
 
 
-    @Test // TEST 7. 계좌 잠금 대기 테스트
+    /**
+     * <p><strong>목적</strong> 출금계좌의 비관적 행 잠금이 같은 계좌의 이체 완료를 지연시키는지 확인한다.</p>
+     * <p><strong>검증 배경</strong> 잠금이 유지되는 동안 다른 거래가 잔액을 확정하면 갱신 손실이 발생할 수 있다.</p>
+     * <p><strong>사전 조건</strong> 한 트랜잭션이 SELECT FOR UPDATE를 유지하고 별도 스레드에서 1,000원 이체를 시작한다.</p>
+     * <p><strong>기대 결과</strong> 잠금 보유 중 Future 대기 시간 초과와 원장 0건을 관찰한다. 해제 뒤 두 잔액에 1,000원 변동과 원장 2건이
+     * 보인다.</p>
+     * <p><strong>정합성 위험</strong> 동시 갱신의 순서가 깨질 수 있다. Future의 시간 제한은 MySQL 오류 1205 관측과 구분한다.</p>
+     */
+    @Test
     void waitForAccountLock() throws Exception {
 
+        // Given. 잠금 보유와 이체를 각각 별도 스레드의 트랜잭션으로 실행한다.
         ExecutorService executor = Executors.newFixedThreadPool(2);
 
         CountDownLatch lockAcquired = new CountDownLatch(1);
@@ -387,7 +443,7 @@ class DepositTransferServiceIntegrationTest {
                     lockAcquired.await(5, TimeUnit.SECONDS)
             ).isTrue();
 
-            // Thread B: 동일 계좌를 사용하는 실제 이체
+            // When. 출금 행의 FOR UPDATE가 확보된 뒤 같은 계좌를 출금하는 이체를 시작한다.
             Future<?> transferFuture = executor.submit(() -> {
 
                 transferStarted.countDown();
@@ -401,7 +457,7 @@ class DepositTransferServiceIntegrationTest {
                     transferStarted.await(5, TimeUnit.SECONDS)
             ).isTrue();
 
-            // 계좌 잠금이 유지되는 동안 이체가 완료되면 안 됨
+            // Then. Future 대기 제한과 미반영 상태를 관찰한 뒤 잠금 해제 후의 잔액·원장을 비교한다.
             assertThatThrownBy(() ->
                     transferFuture.get(500, TimeUnit.MILLISECONDS)
             ).isInstanceOf(TimeoutException.class);
@@ -453,8 +509,17 @@ class DepositTransferServiceIntegrationTest {
     }
 
 
-    @Test // TEST 8. 동시 이체 및 TRAN_SEQ 정합성 - 6개 스레드가 동일한 계좌에서 동시에 1,000원씩 이체
+    /**
+     * <p><strong>목적</strong> 같은 두 계좌로 몰리는 동시 이체에서 잔액과 계좌별 순번의 정합성을 확인한다.</p>
+     * <p><strong>검증 배경</strong> 공통 계좌 행에 여러 요청이 접근해도 잔액과 동일 일자의 순번이 서로 덮어쓰이지 않아야 한다.</p>
+     * <p><strong>사전 조건</strong> 서로 다른 UUID의 1,000원 요청 여섯 개를 같은 출발 신호로 호출한다.</p>
+     * <p><strong>기대 결과</strong> 모든 Future가 완료된 후 잔액은 94,000원과 56,000원, 원장은 12건, 각 계좌 순번은 1부터
+     * 6까지다.</p>
+     * <p><strong>정합성 위험</strong> 잠금이 제 역할을 하지 않으면 이체가 유실되거나 원장 기록이 중복될 수 있다.</p>
+     */
+    @Test
     void concurrentTransfersKeepBalanceAndSequence()  throws Exception {
+        // Given. 같은 계좌 쌍과 업무일을 공유하는 1,000원 이체 여섯 건을 준비한다.
         final int transferCount = 6;
         final long amount = 1_000L;
 
@@ -488,6 +553,7 @@ class DepositTransferServiceIntegrationTest {
                     ready.await(5, TimeUnit.SECONDS)
             ).isTrue();
 
+            // When. 모든 작업이 준비된 뒤 출발 신호를 보내 독립 트랜잭션을 경합시킨다.
             start.countDown();
 
             // 모든 거래 완료 및 예외 확인
@@ -495,6 +561,7 @@ class DepositTransferServiceIntegrationTest {
                 future.get(20, TimeUnit.SECONDS);
             }
 
+            // Then. 모든 서비스가 반환한 뒤 잔액 합산, 원장 건수, 계좌별 순번을 확인한다.
             // 1. 잔액 정합성
             assertThat(balanceOf(fromAccountNo))
                     .isEqualTo(94_000L);
@@ -520,13 +587,23 @@ class DepositTransferServiceIntegrationTest {
     }
 
 
-    @Test // TEST 9. 데드락 발생 테스트
+    /**
+     * <p><strong>목적</strong> 실제 MySQL의 역순 잠금 교착 상태를 오류 코드 1213으로 식별한다.</p>
+     * <p><strong>검증 배경</strong> 교착 상태와 일반 대기를 구분하는 근거가 있어야 거래 장애 결과를 올바르게 해석할 수 있다.</p>
+     * <p><strong>사전 조건</strong> 두 READ_COMMITTED 트랜잭션이 서로 다른 첫 계좌를 잠근 상태에서 상대 계좌를 요청한다.</p>
+     * <p><strong>기대 결과</strong> 한 트랜잭션만 오류를 반환하고 그 원인에 1213이 있으며 양쪽 잔액은 그대로다.</p>
+     * <p><strong>정합성 위험</strong> 잠금 예외가 오분류될 수 있다. 이 테스트는 SQL 잠금 시나리오이며 지급 TX2·TX3의 전이를 실행하지
+     * 않는다.</p>
+     */
+    @Test
     void detectDeadlockWithOppositeLockOrder() throws Exception {
 
+        // Given. 두 독립 트랜잭션의 첫 잠금 확보를 맞출 래치를 준비한다.
         ExecutorService executor = Executors.newFixedThreadPool(2);
         CountDownLatch firstLocksAcquired = new CountDownLatch(2);
 
         try {
+            // When. 두 작업에 계좌 순서를 반대로 전달해 상대 잠금을 기다리도록 한다.
             Future<Throwable> txA = executor.submit(() ->
                     tryLockTwoAccounts(
                             fromAccountNo,
@@ -546,6 +623,7 @@ class DepositTransferServiceIntegrationTest {
             Throwable errorA = txA.get(15, TimeUnit.SECONDS);
             Throwable errorB = txB.get(15, TimeUnit.SECONDS);
 
+            // Then. 한 작업의 1213 오류를 식별하고 쓰기 없는 잠금 시나리오에서 잔액을 확인한다.
             int failures =
                     (errorA == null ? 0 : 1)
                             + (errorB == null ? 0 : 1);
