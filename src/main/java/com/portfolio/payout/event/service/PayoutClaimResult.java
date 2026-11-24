@@ -14,7 +14,7 @@ public record PayoutClaimResult(
         Long payoutAmount
 ) {
     public enum Outcome {
-        CLAIMED, EXISTING, OUTCOME_PENDING
+        CLAIMED, EXISTING, OUTCOME_PENDING, COMPLETED
     }
 
     static PayoutClaimResult from(Outcome outcome, EventPayout payout) {

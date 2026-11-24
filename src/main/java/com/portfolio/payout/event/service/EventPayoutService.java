@@ -17,12 +17,14 @@ public class EventPayoutService {
     private static final int MYSQL_DUPLICATE_KEY = 1062;
 
     private final PayoutClaimService claims;
+    private final PayoutExecutionService execution;
     private final Clock clock;
     private final long dailyProductId;
 
-    EventPayoutService(PayoutClaimService claims, Clock clock,
+    EventPayoutService(PayoutClaimService claims, PayoutExecutionService execution, Clock clock,
                        @Value("${event-payout.daily-product-id}") long dailyProductId) {
         this.claims = claims;
+        this.execution = execution;
         this.clock = clock;
         this.dailyProductId = dailyProductId;
     }
@@ -37,6 +39,20 @@ public class EventPayoutService {
             throw new IllegalStateException("일일 지급 상품이 설정되지 않았습니다.");
         }
         var attempt = new PayoutClaimAttempt(customerNo, dailyProductId, clock.instant());
+        PayoutClaimResult claim = claimPayout(attempt);
+        if (claim.outcome() != PayoutClaimResult.Outcome.CLAIMED) {
+            return claim;
+        }
+
+        var observation = new PayoutExecutionService.CompletionObservation();
+        try {
+            return execution.execute(claim, observation);
+        } catch (RuntimeException failure) {
+            throw PayoutExecutionException.from(claim, observation, failure);
+        }
+    }
+
+    private PayoutClaimResult claimPayout(PayoutClaimAttempt attempt) {
         try {
             return claims.claim(attempt);
         } catch (RuntimeException failure) {

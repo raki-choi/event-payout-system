@@ -19,7 +19,7 @@ public interface EventPayoutRepository extends JpaRepository<EventPayout, Long> 
     Optional<EventPayout> findByCustomerNoAndEventProductIdAndPayoutPeriodKey(
             String customerNo, Long eventProductId, String payoutPeriodKey);
 
-    // TX2/TX3에서 사용 예정: 반드시 호출자의 DB 트랜잭션 내부에서 호출
+    // 호출자의 DB 트랜잭션에서 지급 마스터를 잠근다.
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select p from EventPayout p where p.payoutId = :payoutId")
     Optional<EventPayout> findByIdForUpdate(@Param("payoutId") Long payoutId);

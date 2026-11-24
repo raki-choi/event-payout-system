@@ -11,7 +11,8 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - **PR #1:** 이벤트 지급 마스터(V6)와 이력(V7) 구현.
 - **PR #2:** `DepositTransferRetryService`와 해당 테스트 삭제. **금융거래의 자동 데드락 재시도는 사용하지 않는다.**
 - **Step 7-1:** 일일 캐시 최초 지급 선점 TX1과 UTC 런타임 설정. TX1은 계좌이체를 호출하지 않는다.
-- **PLANNED:** 지급 TX2/TX3 서비스, FAILED 재거래, COMMIT 불명확 결과 대사, 지급 동시성·장애 테스트, Codex 변경 검증 루프.
+- **Step 7-2:** 지급 TX2 원자적 이체·완료 및 실행 결과 구분.
+- **PLANNED:** 지급 TX3 서비스, FAILED 재거래, COMMIT 불명확 결과 대사, Codex 변경 검증 루프.
 - **범위 밖:** Redis/Kafka/Outbox, AWS, 분개·배치 정산 기반 재설계. 추가하려면 사용자 승인 필요.
 
 ## 2. 불변조건
@@ -57,12 +58,13 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - 최초 후보에서 1원부터 `payout_max_amount`까지 균등 추첨한다. 기존 원장 조회, 커밋 불명확 확인, 별도 재거래에는 재추첨이 없다.
 - 서버 접수 `Instant`에서 UTC 처리일시와 KST 업무일을 도출한다. KST [00:00:00, 23:56:00)에 접수하고, 최초 KST 날짜를 기간키와 거래일로 고정한다. 이벤트는 EVENT_MAIN의 UTC 시작 포함·종료 미포함 구간을 검사한다. 승인된 이벤트 값은 UTC `2026-11-01 00:00:00`부터 `2026-12-31 14:59:00`까지다. Docker, MySQL 기본 및 JDBC 세션, JVM의 시간대는 UTC로 설정한다.
 
-**TX2 — 출금·입금 (PLANNED)**
-- TX1 COMMIT이 확인된 뒤 별도 Spring 트랜잭션에서 시작.
+**TX2 — 출금·입금 (Step 7-2)**
+- TX1이 정상 COMMIT되어 CLAIMED가 반환된 호출만 별도 REQUIRES_NEW / READ_COMMITTED 경계에서 시작한다. EXISTING과 OUTCOME_PENDING은 조회 결과로 반환한다.
 - 지급 마스터 `FOR UPDATE` 후 UUID 및 PROCESSING 확인. 이후 계좌번호 오름차순 잠금.
 - 기존 `DepositTransferService.transfer()`를 **같은 TX2 트랜잭션에 참여**시킨다. 해당 메서드는 현재 `@Transactional(isolation = READ_COMMITTED)`이며 기본 전파 `REQUIRED`다. TX2도 격리수준·전파 설정을 일관되게 정의하고 테스트한다.
 - 계좌 잔액 및 `account_entries` 2건 처리 후 마스터 COMPLETED, 동일 UUID의 COMPLETED 이력 INSERT. 하나의 COMMIT으로 확정.
 - 데드락이면 TX2 전체를 ROLLBACK한 뒤 종료. 반복문, 백오프, `@Retryable`, 기존 삭제된 RetryService의 재도입 금지.
+- 호출 본문의 오류와 전체 롤백이 함께 확인되면 호출자에게 ROLLED_BACK을 보고한다. 커밋 경로 오류 또는 완료 여부가 불명확하면 OUTCOME_UNKNOWN을 보고한다. 1213과 1205는 원인으로 구분하며 Step 7-2에서는 두 결과 모두 실패 이력을 작성하거나 이체를 재실행하지 않는다.
 
 **TX3 — 확정 오류 후처리 (PLANNED)**
 - 오케스트레이터는 TX2의 트랜잭션 경계가 완전히 종료된 뒤 오류를 해석한다.
