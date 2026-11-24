@@ -10,7 +10,8 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - **IMPLEMENTED:** V1~V7 원장(Migration/Entity/Repository), 일반 계좌 간 이체 `DepositTransferService.transfer(TransferCommand)`, 관련 단위·DB 통합 테스트 코드.
 - **PR #1:** 이벤트 지급 마스터(V6)와 이력(V7) 구현.
 - **PR #2:** `DepositTransferRetryService`와 해당 테스트 삭제. **금융거래의 자동 데드락 재시도는 사용하지 않는다.**
-- **PLANNED:** 지급 TX1/TX2/TX3 서비스, FAILED 재거래, COMMIT 불명확 결과 대사, 지급 동시성·장애 테스트, Codex 변경 검증 루프.
+- **Step 7-1:** 일일 캐시 최초 지급 선점 TX1과 UTC 런타임 설정. TX1은 계좌이체를 호출하지 않는다.
+- **PLANNED:** 지급 TX2/TX3 서비스, FAILED 재거래, COMMIT 불명확 결과 대사, 지급 동시성·장애 테스트, Codex 변경 검증 루프.
 - **범위 밖:** Redis/Kafka/Outbox, AWS, 분개·배치 정산 기반 재설계. 추가하려면 사용자 승인 필요.
 
 ## 2. 불변조건
@@ -41,19 +42,20 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - 잠금 획득 이후 직전 커밋을 반영하는 데이터 가시성이 필요하다. TX2 외부 물리 트랜잭션에서 READ_COMMITTED를 명시하고 검증한다. 내부 `REQUIRED` 서비스의 격리수준 선언이 외부 트랜잭션을 변경하지 않는다. TX1/TX3/대사에도 같은 최신 조회 원칙을 적용한다.
 - UNIQUE는 최종 방어선이며 잠금과 상태 재검증을 대체하지 않는다. 그룹별 순번 의미를 유지하기 위해 공통 Sequence나 신규 채번 테이블을 도입하지 않는다. 동일 그룹 직렬화와 기존 공통 지급계좌 Hot Row 경합은 감수·측정한다. 기존 마스터 → 계좌번호 오름차순 잠금 순서, TX 경계, 자동 재시도 및 대사 재이체 금지 정책은 유지한다.
 
-## 3. 예정 트랜잭션 흐름
+## 3. 트랜잭션 흐름
 
-**TX1 — 선점 (PLANNED)**
-- 이벤트·상품 유효 기간/상태, 고객·계좌, 지급주기·기간키, 지급액 상한 및 계좌 연관성 검증.
+**TX1 — 최초 지급 선점 (Step 7-1)**
+- 내부 진입점은 `NEVER`, 별도 선점 빈은 `REQUIRES_NEW / READ_COMMITTED`. 서버가 `EVENT_PAYOUT_DAILY_PRODUCT_ID`로 지정한 DAILY 상품을 사용한다. 기존 업무키는 결과를 조회하고, 신규 후보만 시간과 자격을 검증한다.
 - 최초 요청이면 새 UUID와 PROCESSING 마스터 및 이력(`attempt_no=1`, `tran_seq=1`) INSERT 후 COMMIT.
-- 동시에 들어온 업무키 중복 요청은 DB UNIQUE 경쟁을 고려해 처리; 먼저 저장된 마스터의 상태를 재조회. 사전 SELECT만으로 멱등성을 보증하지 않는다.
-- 이미 FAILED인 경우 실제 미지급이 확인된 별도 고객 요청만 재거래 허용.
-- **TX1 COMMIT 응답 유실/결과 불명확:** 동일 업무키로 기존 마스터·UUID·첫 PROCESSING 이력의 존재와 일관성을 먼저 조회한다. 사전 확인 없이 새 마스터를 INSERT하거나 같은 지급 시도를 자동 재실행/중복 TX2 호출하지 않는다. 상태가 확정되지 않으면 보류·대사 대상으로 관리한다. DB 조회가 불가능하면 성공 또는 실패로 단정하지 않는다.
+- 고객 ROW 배타 잠금 없이 DB 업무 UNIQUE로 선점한다. 동시 최초 후보는 각각 추첨할 수 있으며 커밋된 금액만 유효하다. 해당 UNIQUE 충돌은 TX1 종료 후 별도 조회로 확인한다.
+- FAILED 이후 실제 미지급이 확인된 별도 고객 재요청 실행은 후속 단계다. 접수 시간 창과 최초 금액·기간키·거래일 보존 정책을 적용한다.
+- **TX1 COMMIT 응답 유실/결과 불명확:** 동일 업무키로 기존 마스터·UUID·첫 PROCESSING 이력의 존재와 일관성을 먼저 조회한다. 사전 확인 없이 새 마스터를 INSERT하거나 같은 지급 시도를 자동 재실행/중복 TX2 호출하지 않는다. 일치하는 마스터와 최초 이력이 확인되면 기존 건으로 반환하고, 행이 없거나 조회가 실패하면 결과 보류를 반환한다. 별도 영속 관리나 운영 처리는 Step 7-1 범위 밖이다.
+- `hasInitialHistory()`는 마스터의 현재 UUID에 대해 `attempt_no=1`, `tran_seq=1`, `PROCESSING` 이력을 확인하는 최초 선점 전용 검사다. FAILED 재거래의 불명확 결과를 조회할 때는 해당 시도의 UUID·시도번호와 순번 1의 PROCESSING 이력을 일치시켜야 한다. 최초 시도 전용 검사를 그대로 적용하면 정상 커밋된 재거래도 보류될 수 있다.
 
 **TX1 입력값의 업무 검증 책임 (서버 측):**
-- `event_main.event_account`와 요청의 `debit_account_no`가 일치하는지 확인하고, `credit_account_no`가 지급 대상 `customer_no`에 속하는지 검증한다. FK는 계좌 *존재*만 보장하며 계좌 *소유 관계*는 보장하지 않는다.
-- `event_products.payout_max_amount`는 **상한액**이지 자동 지급액이 아니다. 실제 `payout_amount`는 서버에서 신뢰 가능한 당첨 조건/정책에 따라 산정 또는 검증해야 하며 `0 < payout_amount <= payout_max_amount`를 만족해야 한다. **금액 산정의 구체적인 소스·산식은 아직 미확정**이므로 Codex가 임의로 고정 금액이나 클라이언트 입력 신뢰 정책을 만들어서는 안 된다.
-- `payout_cycle`의 ONCE/MONTHLY/DAILY 규칙으로 `payout_period_key`를 서버에서 파생·검증한다. **기간키의 업무 기준 시간대(예: Asia/Seoul)와 `tran_date` 부여 정책은 미확정**이다. 현재 JDBC의 `connectionTimeZone=UTC`만으로 한국 금융 업무일이 정의되지는 않는다; 적용 전 별도 설계 확인이 필요하다.
+- ACTIVE 이벤트·상품·고객을 확인한다. 출금은 `event_main.event_account`로 조회한 실제 `accounts` PK를 사용하고, 수취는 고객 소유 ACTIVE 계좌 중 Java 문자열 오름차순 첫 계좌를 사용한다. 두 PK가 같으면 거부하며 별도 당첨자 원장은 사용하지 않는다.
+- 최초 후보에서 1원부터 `payout_max_amount`까지 균등 추첨한다. 기존 원장 조회, 커밋 불명확 확인, 별도 재거래에는 재추첨이 없다.
+- 서버 접수 `Instant`에서 UTC 처리일시와 KST 업무일을 도출한다. KST [00:00:00, 23:56:00)에 접수하고, 최초 KST 날짜를 기간키와 거래일로 고정한다. 이벤트는 EVENT_MAIN의 UTC 시작 포함·종료 미포함 구간을 검사한다. 승인된 이벤트 값은 UTC `2026-11-01 00:00:00`부터 `2026-12-31 14:59:00`까지다. Docker, MySQL 기본 및 JDBC 세션, JVM의 시간대는 UTC로 설정한다.
 
 **TX2 — 출금·입금 (PLANNED)**
 - TX1 COMMIT이 확인된 뒤 별도 Spring 트랜잭션에서 시작.

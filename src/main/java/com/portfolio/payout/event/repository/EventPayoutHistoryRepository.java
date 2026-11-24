@@ -17,6 +17,7 @@ public interface EventPayoutHistoryRepository
 
     // UUID별 상태 이력 및 가장 최근 상태 이벤트
     List<EventPayoutHistory> findByTranUuidOrderByTranSeqAsc(UUID tranUuid);
+    Optional<EventPayoutHistory> findByTranUuidAndTranSeq(UUID tranUuid, Integer tranSeq);
     Optional<EventPayoutHistory> findTopByTranUuidOrderByTranSeqDesc(UUID tranUuid);
 
     // 마스터 ID를 통한 전체 이력 조회
