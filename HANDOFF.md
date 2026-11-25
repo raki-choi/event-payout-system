@@ -1,6 +1,6 @@
 # Event Payout System — 새 ChatGPT / Codex 세션 인수인계
 
-> 갱신일: 2026-11-22 (KST). 이 문서는 **인수인계 시점의 상태 기록**이며, 모든 로컬 DB나 빌드가 검증되었다는 주장이 아닙니다. 변경을 구현하기 전에 GitHub 현재 브랜치, 마이그레이션 및 실제 테스트 실행 내역을 확인하세요.
+> 갱신일: 2026-11-26 (KST). 이 문서는 **인수인계 시점의 상태 기록**이며, 모든 로컬 DB나 빌드가 검증되었다는 주장이 아닙니다. 변경을 구현하기 전에 GitHub 현재 브랜치, 마이그레이션 및 실제 테스트 실행 내역을 확인하세요.
 
 ## 기준 자료와 접근 경로
 
@@ -17,7 +17,7 @@
 - 각 원장에 대응하는 JPA Entity, Repository와 기존 단위·통합 테스트 파일.
 - `DepositTransferService.transfer(TransferCommand)`는 계좌번호 오름차순으로 잠금한 뒤 두 계좌 잔액을 변경하고 DEBIT/CREDIT 거래이력 2건을 INSERT하여 원자적으로 계좌이체를 수행합니다. `@Transactional(isolation = READ_COMMITTED)`를 사용합니다.
 - PR #2 이후 `DepositTransferRetryService`와 `DepositTransferRetryServiceTest`는 **존재하지 않습니다**. 이를 복원하거나 다른 자동 재시도 래퍼로 대체하지 마세요.
-- 사용자는 이전에 원장 테스트 성공을 보고했지만, CI 또는 최신 전체 테스트의 PASS는 **독립적으로 확인되지 않았습니다**.
+- Step 8-1 작업의 기준은 PR #9 병합 커밋 `de75145b84633f50d5c409945a0977bbca213f68`입니다. 작업 브랜치는 `step-8-1-reconciliation`입니다.
 
 ## 승인된 금융거래 정책 (2026-11-22)
 
@@ -43,13 +43,28 @@
 9. 금융거래 상태 전이는 `ARCHITECTURE.md`에 정의되어 있습니다. COMPLETED는 최종 상태이고, 고객의 FAILED 재거래에는 미지급 확인·새 UUID·증가한 `attempt_no`가 필요합니다. REVIEW_REQUIRED에서 고객 자동 재지급은 금지합니다.
 10. **일일 캐시 TX1:** ACTIVE 고객과 본인 ACTIVE 계좌를 확인하고, 지정 DAILY 상품의 상한 내 균등 추첨으로 금액을 확정합니다. KST [00:00:00, 23:56:00)에 접수하며, 최초 KST 업무일과 양쪽 계좌·금액을 보존합니다. 운영 전에 `EVENT_PAYOUT_DAILY_PRODUCT_ID`와 EVENT_MAIN의 UTC 유효기간 값을 확인하세요. 이 단계의 진입점은 인증된 고객번호를 넘기는 내부 서비스입니다.
 
-## 다음 개발 단계 — Step 8
+## Step 8-1 구현과 Step 8-2 인계
 
-1. Git 브랜치, Flyway 검증, 로컬 MySQL 연결 여부, 기존 전체 테스트 결과를 확인합니다.
-2. Step 7-4 검토 후, 결과 불명확 건의 대사 경로를 별도 승인받아 구현합니다. 지급 ID와 해당 시도의 UUID·시도번호, 직전 커밋 이력 및 계좌원장을 동일 마스터 잠금 아래 확인하세요. 선점·TX2·TX3 결과가 불명확하더라도 자동 재이체나 재기록은 하지 않습니다.
-3. 개발자와 ChatGPT가 계획을 검토하고, 스키마·정책·상태 변경에는 승인을 받습니다.
-4. 검토하기 쉬운 작은 PR 단위로 TX1 선점 영속화 → TX2 원자적 이체/완료 → TX3 확정 실패 → Step 8 대사 → 동시성·장애 회귀 테스트 순서로 구현합니다.
-5. 실제 테스트 실행 출력과 건수, Git Diff 위험 분석, Codex와 개발자의 의사결정 이력, 미해결 예외사항을 기록합니다. 개발자 검토 이후에만 병합합니다.
+- 고객 요청 기반 TX4는 내부 `PayoutReconciliationService`에 구현했습니다. `REQUIRES_NEW / READ_COMMITTED / timeout=60`에서 지급 ID 기준 `FOR UPDATE NOWAIT`에 성공한 뒤 소유권·UUID, 현재 시도의 600초 경계, 전체 이력과 모든 시도의 계좌원장을 대조합니다.
+- 전체 이력 정상·계좌원장 없음이 확인된 만료 시도는 FAILED로 전환하며, 같은 UUID와 ATTEMPT_NO에 `PAYOUT_PROCESSING_EXPIRED`를 추가합니다. 실행 권한은 동일 마스터 잠금과 상태 검증으로 차단합니다. 이상거래는 안전한 이력 추가가 가능한 경우 `PAYOUT_LEDGER_INCONSISTENT`로 격리합니다.
+- 최초 NOWAIT 조회의 JDBC 3572가 정상 롤백된 뒤 `PAYOUT_BUSY`를 반환합니다. 이후 조회 오류, 다른 잠금 오류, 롤백·커밋 장애는 `OUTCOME_UNKNOWN`입니다. 별도의 대사 요청으로 커밋된 FAILED 상태와 원장 부재를 다시 검증할 수 있습니다.
+- Step 8-2에서 기존 지급 요청 경로와 대사 결과를 연결합니다. 다음 명시적 재거래의 자격, 이전 UUID 및 지급 상태는 기존 TX1이 다시 검증합니다. 고객이 다시 요청하지 않은 미완료 거래는 요청 기반 대사의 탐지 대상에 들어오지 않습니다.
+
+### Step 8-1 NOWAIT 적용 전 기준 결과 (2026-11-26 KST)
+
+- MySQL 8.4.13에서 서버·JDBC 세션을 UTC(`+00:00`)로 확인했습니다. `test --rerun bootJar`로 기존 168건과 신규 41건, 전체 209건이 통과했고 실패·건너뜀은 0건입니다. `bootJar` 생성 및 Flyway V1–V7 적용을 확인했습니다.
+- 독립 커넥션의 `performance_schema.data_lock_waits`와 `data_locks`로 실제 지급 마스터 경합을 관측했습니다. TX2 선행 커밋·롤백, TX4 선행 만료 확정 뒤 지연 TX2·TX3 차단, 동시 TX4, 재선점 UUID 변경, MySQL 1205 및 이력 INSERT 실패 시 전체 롤백을 확인했습니다.
+- 실제 TCP에서 COMMIT 요청 전달 전 단절은 PROCESSING을 보존했고, 서버 성공 응답 유실은 FAILED와 이력을 보존했습니다. 응답을 보류하고 시험 커넥션에 1초 읽기 제한을 적용한 경우에도 MySQL은 FAILED를 커밋했습니다. 세 호출은 `OUTCOME_UNKNOWN`을 반환했고 후속 이체·재시도를 실행하지 않았습니다.
+- 지급 메서드별 60초 설정과 물리 TX4의 JDBC 트랜잭션 기한, 커넥션 풀의 30,000ms 대기, Connector/J의 180,000ms 읽기 제한을 확인했습니다. 운영 설정인 60초·180초를 모두 소진하는 장시간 장애 시험은 실행하지 않았습니다.
+
+
+### Step 8-1 NOWAIT 보완 검증 (2026-11-26 KST)
+
+- MySQL 8.4.13, 서버·JDBC 세션 UTC(`+00:00`)에서 `test --rerun bootJar`를 실행했습니다. 기존 기준 209건에서 실행 사례 11건 추가, 10건 수정, 0건 삭제로 전체 220건이 통과했고 실패·건너뜀은 0건입니다. 수정 사례는 TX4·TX2·재선점 경합, 1205 발생 위치, 롤백 후 재요청, TCP 및 timeout 검증의 TX4 조회 경계입니다.
+- `performance_schema`에서 `select * from events_payouts where payout_id = 751 for update nowait`, 3572(`ER_LOCK_NOWAIT`), HY000 및 후속 ROLLBACK 성공을 확인했습니다. 메시지는 “Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.”이었습니다. 예외는 JDBC `SQLException`에서 Hibernate `LockAcquisitionException`, Spring `CannotAcquireLockException`으로 전달됐습니다.
+- 선행 TX4가 잠금을 유지하는 동안 동일 지급의 9건이 모두 `PAYOUT_BUSY`로 종료됐습니다. 독립 지급 ID, TX2·TX3·재선점 선행 잠금, TX4 선행 종료 후 지연 TX2·TX3 차단, 이전 UUID 격리 및 커밋·롤백 후 재요청을 검증했습니다. 관측된 경합에서는 마스터·HISTORY·계좌원장·잔액을 보존했습니다.
+- 정상 롤백 후 Hikari 활성 커넥션 수가 호출 전 값으로 복귀했고 후속 SQL이 성공했습니다. 실제 ROLLBACK 전송 중 단절은 3572에 이어 08007이 발생해 `OUTCOME_UNKNOWN`으로 반환됐습니다. 실제 1205·1213, 후속 조회의 3572, 조회 실패 및 기존 TCP COMMIT 세 시나리오도 판정 불가로 검증했습니다.
+- NOWAIT는 대상 행 잠금 대기를 다룹니다. 운영 부하, 커넥션 풀 포화, 메타데이터 잠금 상황의 종단 응답시간은 이번 시험 범위에 포함되지 않았습니다.
 
 ### Step 7·8 추가 검증 — 그룹별 채번 (2026-11-24 승인)
 
@@ -57,11 +72,11 @@
 - Step 7: FAILED 마스터 동시 재요청 시 하나의 새 시도만 선점하고 같은 ATTEMPT_NO가 여러 UUID에 부여되지 않는지 검증한다. TX2/TX3 경합 시 UUID별 TRAN_SEQ 중복과 잘못된 상태 전이 및 이전 시도의 지연 처리를 방지한다.
 - Step 7: TX2 외부 물리 트랜잭션의 READ_COMMITTED 및 잠금 후 최신 MAX 조회를 검증하고, 기존 수신 동시 이체 테스트 `concurrentTransfersKeepBalanceAndSequence()`를 회귀 실행한다.
 - Step 8: TX2와 대사 경합 시 잘못된 실패 확정 및 중복 이력·새 시도 오염이 발생하지 않는지 검증한다. 대사 재이체 금지 정책을 유지한다.
-- 실제 MySQL 독립 트랜잭션의 동시 실행 결과를 기록한다. 이번 변경은 문서 보완이며 Java/Flyway/테스트 코드 변경이나 테스트 통과를 의미하지 않는다. 그룹별 채번의 확정 규칙은 유지한다.
+- 실제 MySQL 독립 트랜잭션의 동시 실행 결과와 미실행 검증을 기록한다. 그룹별 채번의 확정 규칙은 유지한다.
 
 ## 새로운 ChatGPT 세션에서 사용할 권장 프롬프트
 
-> 금융권 백엔드 포트폴리오 `raki-choi/event-payout-system` 작업을 이어가겠습니다. 연결된 GitHub를 사용하여 최신 `main`을 확인하고 루트의 `AGENTS.md`, `ARCHITECTURE.md`, `DATABASE.md`, `HANDOFF.md`와 실제 V1–V7 SQL, `DepositTransferService`, 지급 Entity/Repository, 테스트 코드를 읽으세요. 연결된 비공개 Notion에서 “Event Payout System — A안 아키텍처·원장·트랜잭션 설계 기준서 v1.0”을 검색하여 설계 근거를 확인하세요. PR #2에서 자동 재시도를 명시적으로 제거했으므로 재구현하지 마세요. 먼저 **Plan-only**로 Step 7 TX1/TX2/TX3 설계안을 작성하고 코드는 수정하지 마세요. TX1 독립 COMMIT, TX2 단일 원자적 트랜잭션, 확정 ROLLBACK에 한정한 TX3, COMMIT 결과 불명확 시 대사를 유지하세요. 문서와 코드의 차이 및 구체적인 통합 테스트 매트릭스를 제시하세요.
+> 금융권 백엔드 포트폴리오 `raki-choi/event-payout-system` 작업을 이어가겠습니다. 연결된 GitHub를 사용하여 최신 `main`을 확인하고 루트의 `AGENTS.md`, `ARCHITECTURE.md`, `DATABASE.md`, `HANDOFF.md`와 실제 V1–V7 SQL, `DepositTransferService`, 지급 Entity/Repository, 테스트 코드를 읽으세요. 연결된 비공개 Notion에서 “Event Payout System — A안 아키텍처·원장·트랜잭션 설계 기준서 v1.0”을 검색하여 설계 근거를 확인하세요. PR #2에서 자동 재시도를 명시적으로 제거했으므로 재구현하지 마세요. 이번 요청 범위를 먼저 확인하세요. Step 8-2에서는 기존 TX1·TX2·TX3와 TX4의 트랜잭션 경계를 유지하면서 고객 요청 연계를 검토하세요. 문서와 코드의 차이 및 구체적인 통합 테스트 매트릭스를 제시하세요.
 
 ## Codex에 사용할 권장 Plan-only 프롬프트
 

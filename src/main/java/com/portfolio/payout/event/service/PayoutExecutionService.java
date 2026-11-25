@@ -33,7 +33,7 @@ class PayoutExecutionService {
         this.clock = clock;
     }
 
-    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, timeout = 60)
     public PayoutClaimResult execute(PayoutClaimResult claim, CompletionObservation observation) {
         TransactionSynchronizationManager.registerSynchronization(observation);
         if (claim.outcome() != PayoutClaimResult.Outcome.CLAIMED) {

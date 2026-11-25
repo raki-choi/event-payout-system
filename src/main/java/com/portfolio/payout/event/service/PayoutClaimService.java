@@ -33,7 +33,7 @@ class PayoutClaimService {
         this.random = random;
     }
 
-    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, timeout = 60)
     public PayoutClaimResult claim(PayoutClaimAttempt attempt) {
         Optional<EventPayout> existing = findPayout(attempt);
         if (existing.isPresent()) {
@@ -55,7 +55,7 @@ class PayoutClaimService {
         return PayoutClaimResult.from(CLAIMED, payout);
     }
 
-    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, readOnly = true)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, readOnly = true, timeout = 60)
     public PayoutClaimResult findRecordedClaim(PayoutClaimAttempt attempt, boolean duplicate) {
         return findPayout(attempt)
                 .filter(payout -> duplicate || payout.getTranUuid().equals(attempt.candidateUuid()))

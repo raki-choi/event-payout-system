@@ -134,6 +134,12 @@ public class EventPayout {
         this.payoutStatus = "FAILED";
     }
 
+    public void requireReview(UUID expectedUuid, LocalDateTime reviewedAt) {
+        requireProcessingAttempt(expectedUuid);
+        this.updatedDatetime = Objects.requireNonNull(reviewedAt, "검토격리일시 필수");
+        this.payoutStatus = "REVIEW_REQUIRED";
+    }
+
     public void startRetry(UUID failedUuid, UUID newUuid, LocalDateTime startedAt) {
         if (!"FAILED".equals(payoutStatus) || completedDatetime != null || !tranUuid.equals(failedUuid)
                 || tranUuid.equals(newUuid)) {

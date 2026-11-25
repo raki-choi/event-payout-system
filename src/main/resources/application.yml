@@ -12,6 +12,8 @@ spring:
       maximum-pool-size: 10
       minimum-idle: 2
       connection-timeout: 30000
+      data-source-properties:
+        socketTimeout: 180000
 
   jpa:
     hibernate:

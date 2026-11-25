@@ -1,0 +1,1187 @@
+package com.portfolio.payout.event.service;
+
+import com.portfolio.payout.deposit.repository.AccountEntryRepository;
+import com.portfolio.payout.event.domain.EventPayoutHistory;
+import com.portfolio.payout.event.repository.EventPayoutHistoryRepository;
+import com.portfolio.payout.event.repository.EventPayoutRepository;
+import com.zaxxer.hikari.HikariDataSource;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
+import org.awaitility.Awaitility;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.mockito.stubbing.Answer;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.UncategorizedSQLException;
+import org.springframework.jdbc.core.ConnectionCallback;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.ConnectionHolder;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.support.JdbcTransactionManager;
+import org.springframework.jdbc.support.GeneratedKeyHolder;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.io.IOException;
+import java.net.URI;
+import java.nio.ByteBuffer;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static com.portfolio.payout.event.service.PayoutReconciliationResult.Outcome.*;
+import static com.portfolio.payout.event.service.PayoutReconciliationResult.Reason.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * 실제 MySQL에서 TX4의 상태 전이, 거래 증거, 마스터 경합 및 실패 원자성을 검증한다.
+ * 별도 JDBC 연결로 커밋 결과를 관찰하고 로컬 TCP 프록시로 COMMIT 단절 위치를 제어한다.
+ */
+@SpringBootTest
+@ExtendWith(OutputCaptureExtension.class)
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
+class PayoutReconciliationIntegrationTest {
+
+    private static final String DEFAULT_URL =
+            "jdbc:mysql://127.0.0.1:3307/event_payout?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true";
+    private static final Instant STARTED = Instant.parse("2026-11-24T14:55:00.123456Z");
+    private static final Instant EXPIRES = STARTED.plusSeconds(600);
+    private static final LocalDate BUSINESS_DATE = LocalDate.parse("2026-11-24");
+
+    private static String directUrl;
+    private static MysqlCommitFaultProxy proxy;
+
+    @DynamicPropertySource
+    static void useMysqlProxy(DynamicPropertyRegistry registry) throws IOException {
+        directUrl = System.getProperty("spring.datasource.url",
+                System.getenv().getOrDefault("SPRING_DATASOURCE_URL", DEFAULT_URL));
+        var server = URI.create(directUrl.substring("jdbc:".length()));
+        proxy = new MysqlCommitFaultProxy(server.getHost(), server.getPort() == -1 ? 3306 : server.getPort());
+        // 테스트 TCP 프록시가 SQL 명령을 읽도록 평문 COM_QUERY를 사용한다.
+        var parameters = server.getRawQuery() == null ? "" : server.getRawQuery().replaceAll(
+                "(?i)(^|&)(sslMode|useSSL|requireSSL|useCompression|useServerPrepStmts)=[^&]*", "");
+        registry.add("spring.datasource.url", () -> "jdbc:mysql://127.0.0.1:" + proxy.port()
+                + server.getRawPath() + "?sslMode=DISABLED&useCompression=false&useServerPrepStmts=false&allowPublicKeyRetrieval=true"
+                + (parameters.isEmpty() ? "" : "&" + parameters));
+        registry.add("spring.datasource.hikari.connection-init-sql", () -> "SET SESSION innodb_lock_wait_timeout = 3");
+    }
+
+    @Autowired PayoutReconciliationService reconciliation;
+    @Autowired PayoutReconciliationTransaction reconciliationTransaction;
+    @Autowired PayoutExecutionService execution;
+    @Autowired PayoutFailureService failureRecorder;
+    @Autowired PayoutRetryClaimService retryClaims;
+    @Autowired JdbcTemplate jdbc;
+    @Autowired HikariDataSource dataSource;
+    @Autowired PlatformTransactionManager transactions;
+    @PersistenceContext EntityManager entityManager;
+    @MockitoBean Clock payoutClock;
+    @MockitoSpyBean EventPayoutHistoryRepository history;
+    @MockitoSpyBean EventPayoutRepository payouts;
+    @MockitoSpyBean AccountEntryRepository accountEntries;
+    @Value("${spring.datasource.username}") String username;
+    @Value("${spring.datasource.password}") String password;
+
+    private JdbcTemplate observer;
+    private String customer;
+    private String funder;
+    private String debit;
+    private String credit;
+    private long eventId;
+    private long productId;
+    private long payoutId;
+    private UUID uuid;
+
+    @BeforeEach
+    void setUp() {
+        observer = new JdbcTemplate(new DriverManagerDataSource(directUrl, username, password));
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        customer = "TC" + suffix;
+        funder = "TF" + suffix;
+        debit = "D-" + suffix;
+        credit = "C-" + suffix;
+        insertAccount(debit, funder, 10_000);
+        insertAccount(credit, customer, 500);
+        eventId = insertKey("""
+                INSERT INTO event_main (event_dept_code, event_type, event_year, event_name, event_status,
+                    event_start_datetime, event_end_datetime, event_account, event_amount,
+                    created_datetime, updated_datetime)
+                VALUES ('TEST', 'CASH', 2026, '일일 캐시', 'ACTIVE', '2026-11-01', '2026-12-31', ?, 0,
+                    UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                """, debit);
+        productId = insertKey("""
+                INSERT INTO event_products (event_id, product_code, product_name, product_status,
+                    payout_cycle, payout_max_amount, created_datetime, updated_datetime)
+                VALUES (?, 'TX4', '일일 캐시', 'ACTIVE', 'DAILY', 500, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                """, eventId);
+        uuid = UUID.randomUUID();
+        payoutId = insertPayout(BUSINESS_DATE, uuid);
+        insertHistory(payoutId, uuid, 1, 1, "PROCESSING", BUSINESS_DATE.toString());
+        when(payoutClock.instant()).thenReturn(EXPIRES.plusSeconds(1));
+    }
+
+    @AfterEach
+    void cleanFixtures() {
+        proxy.clearFault();
+        observer.update("DELETE FROM account_entries WHERE account_no IN (?, ?)", debit, credit);
+        observer.update("DELETE FROM events_payouts_history WHERE event_product_id = ?", productId);
+        observer.update("DELETE FROM events_payouts WHERE event_product_id = ?", productId);
+        observer.update("DELETE FROM event_products WHERE event_product_id = ?", productId);
+        observer.update("DELETE FROM event_main WHERE event_id = ?", eventId);
+        observer.update("DELETE FROM accounts WHERE account_no IN (?, ?)", debit, credit);
+        observer.update("DELETE FROM customers WHERE customer_no IN (?, ?)", customer, funder);
+    }
+
+    @AfterAll
+    static void closeProxy() throws IOException {
+        if (proxy != null) {
+            proxy.close();
+        }
+    }
+
+    /**
+     * KST 자정을 넘은 요청에서도 UTC 시작 시각과 접수 시각 차이로 만료를 계산한다.
+     * 경계 직전에는 상태를 보존하고, 경계부터 실패 이력을 추가해 기존 업무일과 금액을 보호한다.
+     */
+    @ParameterizedTest
+    @CsvSource({"-1000,false", "0,true", "1000,true"})
+    void usesInclusiveExpiryAtMicrosecondPrecision(long nanos, boolean expired) {
+        var result = reconcile(EXPIRES.plusNanos(nanos));
+        assertThat(result.outcome()).isEqualTo(expired ? RETRY_ALLOWED : STILL_PROCESSING);
+        assertThat(result.payoutStatus()).isEqualTo(expired ? "FAILED" : "PROCESSING");
+        assertThat(result.targetUuid()).isEqualTo(uuid);
+        assertMasterUnchangedExceptStatus(expired ? "FAILED" : "PROCESSING", uuid);
+        assertHistory(uuid, expired ? List.of("PROCESSING", "FAILED") : List.of("PROCESSING"));
+        if (expired) {
+            assertThat(result.attemptNo()).isEqualTo(1);
+            assertThat(result.reason()).isEqualTo(PROCESSING_EXPIRED);
+            assertThat(observer.queryForMap("""
+                    SELECT error_code, error_message, processed_by_type, processed_by_id,
+                        DATE_FORMAT(created_datetime, '%Y-%m-%d %H:%i:%s.%f') AS created_at
+                    FROM events_payouts_history WHERE payout_id = ? AND tran_seq = 2
+                    """, payoutId))
+                    .containsEntry("error_code", "PAYOUT_PROCESSING_EXPIRED")
+                    .containsEntry("error_message", "장기 미완료 지급 시도의 실행 권한이 종료되었습니다.")
+                    .containsEntry("processed_by_type", "SYSTEM")
+                    .containsEntry("processed_by_id", "PAYOUT_RECONCILIATION")
+                    .containsEntry("created_at", "2026-11-24 15:05:01.123456");
+        }
+        assertNoPayment();
+    }
+
+    /**
+     * 하루 전 거래일을 보존한 고객 재거래에 현재 UUID의 시작 시각을 적용한다.
+     * 처음 TX4가 정리한 FAILED 이력을 실제 재거래가 수용하며, 이전 시작일로 새 시도를 만료시키지 않는다.
+     */
+    @Test
+    void expiresCurrentRetryFromItsOwnStartAndRemainsEligibleForExplicitRetry() {
+        insertHistory(payoutId, uuid, 1, 4, "PROCESSING", BUSINESS_DATE.toString());
+        assertThat(reconcile(EXPIRES).outcome()).isEqualTo(RETRY_ALLOWED);
+        assertThat(observer.queryForList("""
+                SELECT tran_seq FROM events_payouts_history WHERE payout_id = ? ORDER BY tran_seq
+                """, Integer.class, payoutId)).containsExactly(1, 4, 5);
+
+        var retryStart = Instant.parse("2026-11-25T03:00:00Z");
+        var retry = retryClaims.claim(customer, payoutId, uuid, retryStart, new PayoutClaimWrite());
+        assertThat(retry.tranUuid()).isNotEqualTo(uuid);
+        assertThat(retry.attemptNo()).isEqualTo(2);
+        assertThat(retry.tranDate()).isEqualTo(BUSINESS_DATE);
+        assertThat(reconcile(retryStart.plusSeconds(600).minusNanos(1000), retry.tranUuid(), 2).outcome())
+                .isEqualTo(STILL_PROCESSING);
+        var retryExpiry = retryStart.plusSeconds(600);
+        when(payoutClock.instant()).thenReturn(retryExpiry.plusSeconds(1));
+        var result = reconcile(retryExpiry, retry.tranUuid(), 2);
+        assertThat(result.outcome()).isEqualTo(RETRY_ALLOWED);
+        assertThat(result.attemptNo()).isEqualTo(2);
+        assertMasterUnchangedExceptStatus("FAILED", retry.tranUuid());
+        assertHistory(uuid, List.of("PROCESSING", "PROCESSING", "FAILED"));
+        assertHistory(retry.tranUuid(), List.of("PROCESSING", "FAILED"));
+        assertNoPayment();
+    }
+
+    /**
+     * 정상 TX2 완료와 원장 쌍, 미지급으로 확인된 FAILED를 각각 읽는다.
+     * 대사가 최종 상태를 반복 갱신하거나 상태 이력을 중복 추가하면 기존 감사 기록이 손상된다.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void verifiesTerminalStatesWithoutWriting(boolean paid) {
+        if (paid) {
+            execution.execute(claim(), new PayoutExecutionService.CompletionObservation());
+        } else {
+            markTerminal("FAILED");
+        }
+        var result = reconcile(EXPIRES);
+        assertThat(result.outcome()).isEqualTo(paid ? ALREADY_COMPLETED : RETRY_ALLOWED);
+        assertThat(result.reason()).isEqualTo(paid ? VERIFIED_PAYMENT : VERIFIED_FAILED_UNPAID);
+        assertMasterUnchangedExceptStatus(paid ? "COMPLETED" : "FAILED", uuid);
+        assertHistory(uuid, List.of("PROCESSING", paid ? "COMPLETED" : "FAILED"));
+    }
+
+    /**
+     * 같은 UUID에 입출금 근거가 있으면 PROCESSING을 검토 대상으로 격리한다.
+     * 정상 원장 쌍, 부분 지급, 추가 또는 변조된 원장, 이전 시도의 원장이 있어도 자동 재거래로 이어지지 않는다.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"pair", "onlyDebit", "onlyCredit", "extra", "previous"})
+    void quarantinesProcessingWithAnyPaymentEvidence(String defect) {
+        if ("previous".equals(defect)) {
+            markTerminal("FAILED");
+            var retry = retryClaims.claim(customer, payoutId, uuid, STARTED.plusSeconds(1), new PayoutClaimWrite());
+            insertEntry(uuid, debit, funder, "DEBIT", -100, BUSINESS_DATE, 1);
+            var result = reconcile(EXPIRES.plusSeconds(1), retry.tranUuid(), 2);
+            assertReviewRecorded(result, retry.tranUuid());
+            assertHistory(uuid, List.of("PROCESSING", "FAILED"));
+            return;
+        }
+
+        if (!"onlyCredit".equals(defect)) {
+            insertEntry(uuid, debit, funder, "DEBIT", -100, BUSINESS_DATE, 1);
+        }
+        if (!"onlyDebit".equals(defect)) {
+            insertEntry(uuid, credit, customer, "CREDIT", 100, BUSINESS_DATE, 1);
+        }
+        if ("extra".equals(defect)) {
+            insertEntry(uuid, debit, funder, "DEBIT", -100, BUSINESS_DATE.plusDays(1), 1);
+        }
+        assertReviewRecorded(reconcile(EXPIRES), uuid);
+        assertThat(reconcile(EXPIRES).reason()).isEqualTo(ALREADY_UNDER_REVIEW);
+        assertThatThrownBy(() -> retryClaims.claim(customer, payoutId, uuid, EXPIRES, new PayoutClaimWrite()))
+                .isInstanceOf(IllegalStateException.class);
+        assertHistory(uuid, List.of("PROCESSING", "REVIEW_REQUIRED"));
+    }
+
+    /**
+     * COMPLETED여도 UUID의 전체 원장 중 잘못된 계좌, 금액, 부호, 소유자 또는 날짜는 오류다.
+     * 계좌나 거래일자로 조회를 좁히면 근거를 잃고 정상거래를 잘못 보고할 수 있다.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"account", "amount", "sign", "customer", "date", "extra", "debitCustomer"})
+    void flagsCorruptCompletedEvidenceWithoutChangingTerminalStatus(String defect) {
+        markTerminal("COMPLETED");
+        insertEntry(uuid, debit, "debitCustomer".equals(defect) ? customer : funder, "DEBIT", -100,
+                BUSINESS_DATE, 1);
+        insertEntry(uuid, "account".equals(defect) ? debit : credit, "customer".equals(defect) ? funder : customer,
+                "CREDIT", "amount".equals(defect) ? 101 : "sign".equals(defect) ? -100 : 100,
+                "date".equals(defect) ? BUSINESS_DATE.plusDays(1) : BUSINESS_DATE, 2);
+        if ("extra".equals(defect)) {
+            insertEntry(uuid, debit, funder, "DEBIT", -100, BUSINESS_DATE.plusDays(1), 1);
+        }
+        var result = reconcile(EXPIRES);
+        assertThat(result.outcome()).isEqualTo(REVIEW_REQUIRED);
+        assertThat(result.payoutStatus()).isEqualTo("COMPLETED");
+        assertMasterUnchangedExceptStatus("COMPLETED", uuid);
+        assertHistory(uuid, List.of("PROCESSING", "COMPLETED"));
+    }
+
+    /**
+     * FAILED에 자금 이동 증거가 있으면 재거래를 허용하지 않는다.
+     * 기존 최종 상태는 보존하되 운영 검토 판정을 돌려준다.
+     */
+    @Test
+    void verifiesFailedMustHaveNoEntries() {
+        markTerminal("FAILED");
+        insertEntry(uuid, credit, customer, "CREDIT", 100, BUSINESS_DATE, 1);
+        var result = reconcile(EXPIRES);
+        assertThat(result.outcome()).isEqualTo(REVIEW_REQUIRED);
+        assertThat(result.payoutStatus()).isEqualTo("FAILED");
+        assertMasterUnchangedExceptStatus("FAILED", uuid);
+        assertHistory(uuid, List.of("PROCESSING", "FAILED"));
+    }
+
+    /**
+     * 시도번호 혼입, 최초 이력 누락, 종료 상태 충돌 및 타 지급 UUID 연결을 확인한다.
+     * 현재 시도를 안전하게 기록할 수 없으면 PROCESSING과 기존 이력을 보존한다.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"mixedAttempt", "duplicateAttempt", "missingFirst", "conflictingTerminal",
+            "wrongBusinessKey", "foreignHistory", "foreignMaster", "sequenceLimit"})
+    void refusesToAppendWhenCurrentHistoryIsUnsafe(String defect) {
+        switch (defect) {
+            case "mixedAttempt" -> insertHistory(payoutId, uuid, 2, 4, "PROCESSING", BUSINESS_DATE.toString());
+            case "duplicateAttempt" ->
+                    insertHistory(payoutId, UUID.randomUUID(), 1, 1, "PROCESSING", BUSINESS_DATE.toString());
+            case "missingFirst" -> {
+                observer.update("DELETE FROM events_payouts_history WHERE payout_id = ?", payoutId);
+                insertHistory(payoutId, uuid, 1, 2, "PROCESSING", BUSINESS_DATE.toString());
+            }
+            case "conflictingTerminal" -> {
+                insertHistory(payoutId, uuid, 1, 2, "FAILED", BUSINESS_DATE.toString());
+                insertHistory(payoutId, uuid, 1, 3, "COMPLETED", BUSINESS_DATE.toString());
+            }
+            case "wrongBusinessKey" -> insertHistory(payoutId, uuid, 1, 4, "PROCESSING", "2026-11-25");
+            case "foreignHistory" -> {
+                long foreignPayout = insertPayout(BUSINESS_DATE.plusDays(1), UUID.randomUUID());
+                insertHistory(foreignPayout, uuid, 1, 4, "PROCESSING", "2026-11-25");
+            }
+            case "foreignMaster" -> insertPayout(BUSINESS_DATE.plusDays(1), uuid);
+            case "sequenceLimit" ->
+                    insertHistory(payoutId, uuid, 1, Integer.MAX_VALUE, "PROCESSING", BUSINESS_DATE.toString());
+            default -> throw new IllegalArgumentException(defect);
+        }
+        var before = historyStatuses(uuid);
+        var result = reconcile(EXPIRES);
+        assertThat(result.outcome()).isEqualTo(REVIEW_REQUIRED);
+        assertThat(result.payoutStatus()).isEqualTo("PROCESSING");
+        assertMasterUnchangedExceptStatus("PROCESSING", uuid);
+        assertHistory(uuid, before);
+        assertNoPayment();
+    }
+
+    /**
+     * 이전 시도의 종료 상태만 불일치하면 식별이 가능한 현재 시도를 운영 검토로 묶는다.
+     * 이전 기록을 고치거나 현재 시도에 잘못된 번호를 추가할 경우 감사 이력의 연결을 잃는다.
+     */
+    @Test
+    void recordsReviewWhenOnlyPreviousHistoryIsInconsistent() {
+        markTerminal("FAILED");
+        var retry = retryClaims.claim(customer, payoutId, uuid, STARTED.plusSeconds(1), new PayoutClaimWrite());
+        insertHistory(payoutId, uuid, 1, 3, "COMPLETED", BUSINESS_DATE.toString());
+        var result = reconcile(EXPIRES.plusSeconds(1), retry.tranUuid(), 2);
+        assertThat(result.reason()).isEqualTo(INCONSISTENT_LEDGER);
+        assertReviewRecorded(result, retry.tranUuid());
+        assertHistory(uuid, List.of("PROCESSING", "FAILED", "COMPLETED"));
+        assertNoPayment();
+    }
+
+    /**
+     * 소유권과 최초 조회의 예상 식별자를 잠금 아래 확인한다.
+     * 다른 고객에게 지급 정보를 공개하거나 오래된 요청이 현재 시도를 변경하면 안 된다.
+     */
+    @Test
+    void checksOwnershipAndExpectedAttempt() {
+        var foreign = reconciliation.reconcile(funder, payoutId, uuid, EXPIRES, null);
+        assertThat(foreign.reason()).isEqualTo(PAYOUT_NOT_FOUND);
+        assertThat(foreign.currentUuid()).isNull();
+        assertThat(foreign.payoutStatus()).isNull();
+
+        var stale = reconcile(EXPIRES, uuid, 2);
+        assertThat(stale.outcome()).isEqualTo(ATTEMPT_CHANGED);
+        assertThat(stale.reason()).isEqualTo(ATTEMPT_NUMBER_CHANGED);
+        assertThat(stale.attemptNo()).isEqualTo(1);
+        assertMasterUnchangedExceptStatus("PROCESSING", uuid);
+        assertHistory(uuid, List.of("PROCESSING"));
+    }
+
+    /**
+     * TX2의 마스터 잠금을 유지한 상태에서 TX4가 경합을 반환하는지 확인한다.
+     * 잠금 해제 후 별도 요청은 TX2 커밋이면 완료를, 롤백이면 만료 미지급을 검증한다.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void returnsBusyWhileTx2OwnsMasterAndReconcilesItsOutcomeAfterRelease(boolean commit) throws Exception {
+        var flushed = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            EventPayoutHistory row = invocation.getArgument(0);
+            entityManager.persist(row);
+            entityManager.flush();
+            flushed.countDown();
+            await(release);
+            if (!commit) {
+                throw new IllegalStateException("테스트 TX2 롤백");
+            }
+            return row;
+        }).when(history).saveAndFlush(any(EventPayoutHistory.class));
+
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            var tx2 = threads.submit(() -> {
+                if (commit) {
+                    execution.execute(claim(), new PayoutExecutionService.CompletionObservation());
+                } else {
+                    assertThatThrownBy(() -> execution.execute(claim(), new PayoutExecutionService.CompletionObservation()))
+                            .isInstanceOf(IllegalStateException.class).hasMessage("테스트 TX2 롤백");
+                }
+            });
+            try {
+                await(flushed);
+                var tx4 = threads.submit(() -> reconcile(EXPIRES));
+                assertBusy(tx4.get(5, TimeUnit.SECONDS), payoutId, uuid);
+                assertThat(tx2).isNotDone();
+                assertProcessingWithoutPayment();
+                release.countDown();
+                tx2.get(10, TimeUnit.SECONDS);
+
+                var result = reconcile(EXPIRES);
+                assertThat(result.outcome()).isEqualTo(commit ? ALREADY_COMPLETED : RETRY_ALLOWED);
+                assertHistory(uuid, List.of("PROCESSING", commit ? "COMPLETED" : "FAILED"));
+                if (commit) {
+                    assertCompletedPayment();
+                } else {
+                    assertNoPayment();
+                }
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    /**
+     * 선행 TX4가 잠금을 유지하는 동안 동일 지급의 후속 9건이 모두 경합으로 종료되는지 확인한다.
+     * 같은 잠금을 실제로 기다린 TX2·TX3는 커밋 이후 이체와 중복 상태 기록을 차단해야 한다.
+     */
+    @Test
+    void firstTx4ReturnsBusyToNinePeersAndFencesWaitingTx2AndTx3() throws Exception {
+        var flushed = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var rollback = rollbackEvidence();
+        doAnswer(invocation -> {
+            EventPayoutHistory row = invocation.getArgument(0);
+            entityManager.persist(row);
+            entityManager.flush();
+            flushed.countDown();
+            await(release);
+            return row;
+        }).when(history).save(any(EventPayoutHistory.class));
+
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = threads.submit(() -> reconcile(EXPIRES));
+            try {
+                await(flushed);
+                var peers = new ArrayList<Future<PayoutReconciliationResult>>();
+                for (int index = 0; index < 9; index++) {
+                    peers.add(threads.submit(() -> reconcile(EXPIRES)));
+                }
+                for (var peer : peers) {
+                    assertBusy(peer.get(5, TimeUnit.SECONDS), payoutId, uuid);
+                }
+                assertThat(first).isNotDone();
+                verify(history, times(1)).findByPayoutIdOrderByPayoutHistoryIdAsc(payoutId);
+                verify(history, times(1)).save(any(EventPayoutHistory.class));
+                assertProcessingWithoutPayment();
+
+                var tx2 = threads.submit(() -> assertThatThrownBy(
+                        () -> execution.execute(claim(), new PayoutExecutionService.CompletionObservation()))
+                        .isInstanceOf(IllegalStateException.class));
+                var tx3 = threads.submit(() -> failureRecorder.recordFailure(rollback,
+                        new PayoutFailureService.CompletionObservation()));
+                awaitMasterLockWait(2);
+                assertMasterUnchangedExceptStatus("PROCESSING", uuid);
+                release.countDown();
+
+                assertThat(first.get(10, TimeUnit.SECONDS).reason()).isEqualTo(PROCESSING_EXPIRED);
+                tx2.get(10, TimeUnit.SECONDS);
+                assertThat(tx3.get(10, TimeUnit.SECONDS))
+                        .isEqualTo(PayoutExecutionException.FailureRecordOutcome.REJECTED);
+                assertThat(reconcile(EXPIRES).reason()).isEqualTo(VERIFIED_FAILED_UNPAID);
+                assertMasterUnchangedExceptStatus("FAILED", uuid);
+                assertHistory(uuid, List.of("PROCESSING", "FAILED"));
+                assertNoPayment();
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    /**
+     * 재선점이 잠금을 점유한 동안 TX4의 경합 응답과 재선점의 정상 커밋을 확인한다.
+     * 이후 이전 UUID 요청도 새 시도의 이체 권한과 최초 이력을 건드리지 않아야 한다.
+     */
+    @Test
+    void staleTx4DoesNotTouchRetryThatClaimedTheMaster() throws Exception {
+        markTerminal("FAILED");
+        var flushed = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        holdHistoryFlush(flushed, release);
+
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            var retry = threads.submit(() -> retryClaims.claim(customer, payoutId, uuid, EXPIRES,
+                    new PayoutClaimWrite()));
+            try {
+                await(flushed);
+                var delayed = threads.submit(() -> reconcile(EXPIRES));
+                assertBusy(delayed.get(5, TimeUnit.SECONDS), payoutId, uuid);
+                assertThat(retry).isNotDone();
+                assertMasterUnchangedExceptStatus("FAILED", uuid);
+                assertHistory(uuid, List.of("PROCESSING", "FAILED"));
+                assertNoPayment();
+                release.countDown();
+
+                var current = retry.get(10, TimeUnit.SECONDS);
+                var result = reconcile(EXPIRES);
+                assertThat(result.outcome()).isEqualTo(ATTEMPT_CHANGED);
+                assertThat(result.targetUuid()).isEqualTo(uuid);
+                assertThat(result.currentUuid()).isEqualTo(current.tranUuid());
+                assertMasterUnchangedExceptStatus("PROCESSING", current.tranUuid());
+                assertHistory(uuid, List.of("PROCESSING", "FAILED"));
+                assertHistory(current.tranUuid(), List.of("PROCESSING"));
+                assertNoPayment();
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    /**
+     * JDBC로 마스터를 점유한 동안 TX4의 실제 실행 SQL과 MySQL·Hibernate·Spring 예외를 확인한다.
+     * 롤백 후 경합 결과를 반환하고 커넥션을 돌려줘야 하며 지급 원장은 그대로 유지한다.
+     */
+    @Test
+    void reportsRealNowaitSql3572ExceptionChainAndReleasesConnection() {
+        var before = dataSource.getHikariPoolMXBean().getActiveConnections();
+        observerTransaction().executeWithoutResult(status -> {
+            lockMaster(payoutId);
+            var observation = new PayoutReconciliationTransaction.LockObservation();
+            var error = assertThrows(DataAccessException.class, () -> reconciliationTransaction.reconcile(
+                    customer, payoutId, uuid, EXPIRES, null, observation));
+            var path = new ArrayList<String>();
+            for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+                path.add(cause.getClass().getName());
+            }
+            assertThat(path).containsExactly("org.springframework.dao.CannotAcquireLockException",
+                    "org.hibernate.exception.LockAcquisitionException", "java.sql.SQLException");
+            var sql = (SQLException) error.getMostSpecificCause();
+            assertThat(sql.getErrorCode()).isEqualTo(3572);
+            assertThat(sql.getSQLState()).isEqualTo("HY000");
+            assertThat(sql.getMessage()).isNotBlank();
+            assertThat(observation.rolledBackLookupFailure(error)).isTrue();
+
+            verifyRealNowaitSql(path, sql.getMessage());
+            assertBusy(reconcile(EXPIRES), payoutId, uuid);
+            assertThat(dataSource.getHikariPoolMXBean().getActiveConnections()).isEqualTo(before);
+            assertThat(jdbc.queryForObject("SELECT 1", Integer.class)).isEqualTo(1);
+            assertProcessingWithoutPayment();
+        });
+        assertThat(reconcile(EXPIRES).outcome()).isEqualTo(RETRY_ALLOWED);
+    }
+
+    /**
+     * 실제 NOWAIT 오류 다음에 같은 연결의 ROLLBACK 전송을 차단한다.
+     * 롤백 확인에 통신 장애가 겹치면 경합으로 확정하지 않고 원장도 변경하지 않아야 한다.
+     */
+    @Test
+    void returnsUnknownWhenRollbackConnectionBreaksAfterRealNowait(CapturedOutput output) {
+        observerTransaction().executeWithoutResult(status -> {
+            lockMaster(payoutId);
+            var disconnected = proxy.armRollbackAfterNowait(payoutId);
+            var result = reconcile(EXPIRES);
+            assertThat(disconnected).succeedsWithin(Duration.ofSeconds(5));
+            assertThat(output).contains("ErrorCode: 3572", "SQLSTATE(08007)",
+                    "Application exception overridden by rollback exception");
+            assertThat(result.outcome()).isEqualTo(OUTCOME_UNKNOWN);
+            assertThat(result.customerMessage()).isNull();
+            assertProcessingWithoutPayment();
+        });
+        assertThat(reconcile(EXPIRES).outcome()).isEqualTo(RETRY_ALLOWED);
+    }
+
+    /**
+     * TX3가 실패 이력을 기록한 뒤 마스터 잠금을 유지할 때 후속 TX4를 실행한다.
+     * TX4가 먼저 경합으로 종료되고 TX3의 실패 기록이 정상 커밋되어야 한다.
+     */
+    @Test
+    void returnsBusyWhileTx3RecordsVerifiedRollback() throws Exception {
+        var rollback = rollbackEvidence();
+        var flushed = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        holdHistoryFlush(flushed, release);
+
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            var tx3 = threads.submit(() -> failureRecorder.recordFailure(rollback,
+                    new PayoutFailureService.CompletionObservation()));
+            try {
+                await(flushed);
+                var tx4 = threads.submit(() -> reconcile(EXPIRES));
+                assertBusy(tx4.get(5, TimeUnit.SECONDS), payoutId, uuid);
+                assertThat(tx3).isNotDone();
+                assertProcessingWithoutPayment();
+            } finally {
+                release.countDown();
+            }
+            assertThat(tx3.get(10, TimeUnit.SECONDS))
+                    .isEqualTo(PayoutExecutionException.FailureRecordOutcome.RECORDED);
+        }
+        assertThat(reconcile(EXPIRES).reason()).isEqualTo(VERIFIED_FAILED_UNPAID);
+        assertHistory(uuid, List.of("PROCESSING", "FAILED"));
+        assertNoPayment();
+    }
+
+    /**
+     * 한 지급의 배타 잠금을 유지한 채 같은 계좌를 쓰는 다른 지급 ID의 대사를 실행한다.
+     * NOWAIT 범위가 대상 마스터의 PK보다 넓으면 독립된 지급의 진행까지 막는다.
+     */
+    @Test
+    void reconcilesAnotherPayoutWhileFirstMasterIsLocked() throws Exception {
+        // Given. 계좌는 공유하지만 별도 지급 ID와 UUID를 가진 두 시도다.
+        var otherUuid = UUID.randomUUID();
+        var otherDate = BUSINESS_DATE.plusDays(1);
+        var otherId = insertPayout(otherDate, otherUuid);
+        insertHistory(otherId, otherUuid, 1, 1, "PROCESSING", otherDate.toString());
+        var firstFlushed = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            EventPayoutHistory row = invocation.getArgument(0);
+            entityManager.persist(row);
+            entityManager.flush();
+            if (row.getPayoutId().equals(payoutId)) {
+                firstFlushed.countDown();
+                await(release);
+            }
+            return row;
+        }).when(history).save(any(EventPayoutHistory.class));
+
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = threads.submit(() -> reconcile(EXPIRES));
+            try {
+                // When. 첫 TX4가 마스터 잠금을 유지하는 동안 두 번째 TX4를 실행한다.
+                await(firstFlushed);
+                var other = threads.submit(() -> reconciliation.reconcile(customer, otherId, otherUuid, EXPIRES, 1));
+                assertThat(other.get(5, TimeUnit.SECONDS).outcome()).isEqualTo(RETRY_ALLOWED);
+
+                // Then. 두 번째 TX4만 커밋됐으며, 원장은 첫 TX4의 미커밋 변경과 분리된다.
+                assertThat(first).isNotDone();
+                assertThat(observer.queryForObject("SELECT payout_status FROM events_payouts WHERE payout_id = ?",
+                        String.class, otherId)).isEqualTo("FAILED");
+                assertThat(observer.queryForList("""
+                        SELECT tran_status FROM events_payouts_history WHERE payout_id = ? ORDER BY tran_seq
+                        """, String.class, otherId)).containsExactly("PROCESSING", "FAILED");
+                assertProcessingWithoutPayment();
+            } finally {
+                release.countDown();
+            }
+            assertThat(first.get(10, TimeUnit.SECONDS).reason()).isEqualTo(PROCESSING_EXPIRED);
+        }
+    }
+
+    /**
+     * 최초 NOWAIT가 성공한 뒤 필수 이력 조회 지점에서 실제 MySQL 잠금 오류를 발생시킨다.
+     * 1205와 후속 조회의 3572는 모두 판정 불가이며 원장과 잔액을 보존해야 한다.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {1205, 3572})
+    void doesNotClassifyLaterMysqlLockErrorsAsPayoutBusy(int expectedCode) {
+        var errorCode = new AtomicReference<Integer>();
+        var clause = expectedCode == 3572 ? "FOR UPDATE NOWAIT" : "FOR UPDATE";
+        doAnswer(invocation -> {
+            lockAccountInTx4(clause, errorCode);
+            throw new AssertionError("경쟁 계좌의 MySQL 잠금 오류가 필요합니다.");
+        }).when(history).findByPayoutIdOrderByPayoutHistoryIdAsc(payoutId);
+
+        var result = observerTransaction().execute(status -> {
+            observer.queryForObject("SELECT account_no FROM accounts WHERE account_no = ? FOR UPDATE",
+                    String.class, debit);
+            return reconcile(EXPIRES);
+        });
+        assertThat(errorCode.get()).isEqualTo(expectedCode);
+        assertThat(result.outcome()).isEqualTo(OUTCOME_UNKNOWN);
+        assertProcessingWithoutPayment();
+    }
+
+    /**
+     * 최초 조회의 오류 변환 경계에 JDBC 원인과 연결 예외를 주입한다.
+     * 동일한 오류 문구나 HY000만으로 경합을 반환하거나, 연결 예외의 별도 장애를 놓치면 안 된다.
+     */
+    @ParameterizedTest
+    @CsvSource({"1205,HY000,,false", "1213,40001,,false", "0,HY000,3572,true",
+            "3572,HY000,1205,false", "3572,HY000,0,false"})
+    void classifiesOnlyUnambiguous3572AtInitialLookup(
+            int firstCode, String sqlState, Integer nextCode, boolean busy) {
+        var jdbcFailure = new SQLException("Do not wait for lock.", sqlState, firstCode);
+        if (nextCode != null) {
+            String nextState = nextCode == 0 ? "08006" : "HY000";
+            jdbcFailure.setNextException(new SQLException("테스트 연결 예외", nextState, nextCode));
+        }
+        doThrow(new UncategorizedSQLException("테스트 최초 마스터 조회", null, jdbcFailure))
+                .when(payouts).findByIdForUpdateNoWait(payoutId);
+
+        var result = reconcile(EXPIRES);
+        if (busy) {
+            assertBusy(result, payoutId, uuid);
+        } else {
+            assertThat(result.outcome()).isEqualTo(OUTCOME_UNKNOWN);
+        }
+        assertProcessingWithoutPayment();
+    }
+
+    /**
+     * 최초 NOWAIT 성공 후 보조 계좌 잠금과 지급 마스터 잠금의 순서를 역전해 실제 데드락을 만든다.
+     * MySQL 1213으로 롤백된 TX4는 경합 허용이나 지급 실패 확정을 반환하지 않아야 한다.
+     */
+    @Test
+    void doesNotClassifyActualMysqlDeadlockAsPayoutBusy() throws Exception {
+        // Given. 테스트 이력 조회에서 지급 마스터 뒤에 보조 계좌 잠금을 요청하도록 한다.
+        var accountLocked = new CountDownLatch(1);
+        var tx4OwnsMaster = new CountDownLatch(1);
+        var errorCode = new AtomicReference<Integer>();
+        doAnswer(invocation -> {
+            tx4OwnsMaster.countDown();
+            lockAccountInTx4("FOR UPDATE", errorCode);
+            throw new AssertionError("MySQL 데드락의 희생 트랜잭션은 TX4여야 합니다.");
+        }).when(history).findByPayoutIdOrderByPayoutHistoryIdAsc(payoutId);
+
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            var holder = threads.submit(() -> observerTransaction().executeWithoutResult(status -> {
+                observer.update("UPDATE accounts SET balance = balance + 1 WHERE account_no IN (?, ?)", debit, credit);
+                accountLocked.countDown();
+                await(tx4OwnsMaster);
+                lockMaster(payoutId);
+                status.setRollbackOnly();
+            }));
+            // When. 보조 계좌를 먼저 수정한 트랜잭션이 반대 순서로 마스터를 요청한다.
+            await(accountLocked);
+            var result = reconcile(EXPIRES);
+            holder.get(10, TimeUnit.SECONDS);
+
+            // Then. 실제 희생 트랜잭션의 오류번호와 대사 결과를 함께 확인한다.
+            assertThat(errorCode.get()).isEqualTo(1213);
+            assertThat(result.outcome()).isEqualTo(OUTCOME_UNKNOWN);
+        }
+        assertProcessingWithoutPayment();
+    }
+
+    /**
+     * 필수 원장의 조회 지점에서 실제 MySQL 1054를 발생시킨다.
+     * 조회 오류를 0건으로 해석하면 이미 지급된 건의 실행 권한을 잘못 종료할 수 있다.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void lookupFailureCannotBeInterpretedAsNoLedger(boolean paymentLookup) {
+        String unavailableProjection = paymentLookup
+                ? "SELECT missing_column_for_test FROM account_entries"
+                : "SELECT missing_column_for_test FROM events_payouts_history";
+        Answer<Object> rejectRead = invocation -> {
+            try {
+                jdbc.queryForList(unavailableProjection);
+            } catch (DataAccessException failure) {
+                assertThat(failure.getMostSpecificCause()).isInstanceOfSatisfying(SQLException.class,
+                        sql -> assertThat(sql.getErrorCode()).isEqualTo(1054));
+                throw failure;
+            }
+            throw new AssertionError("MySQL 1054가 발생해야 합니다.");
+        };
+        if (paymentLookup) {
+            doAnswer(rejectRead).when(accountEntries).findByTranUuidIn(any());
+        } else {
+            doAnswer(rejectRead).when(history).findByPayoutIdOrderByPayoutHistoryIdAsc(payoutId);
+        }
+        var result = reconcile(EXPIRES);
+        assertThat(result.outcome()).isEqualTo(OUTCOME_UNKNOWN);
+        assertThat(result.payoutStatus()).isNull();
+        assertMasterUnchangedExceptStatus("PROCESSING", uuid);
+        assertHistory(uuid, List.of("PROCESSING"));
+        assertNoPayment();
+    }
+
+    /**
+     * 마스터 UPDATE가 실행된 같은 JDBC 연결에서 중복 이력 INSERT를 수행해 MySQL 1062를 발생시킨다.
+     * HISTORY INSERT가 실패하면 앞서 실행한 마스터 UPDATE도 함께 롤백되어야 한다.
+     */
+    @Test
+    void rollsBackFlushedMasterWhenActualHistoryInsertFails() {
+        var firstInsert = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            if (!firstInsert.getAndSet(false)) {
+                EventPayoutHistory row = invocation.getArgument(0);
+                entityManager.persist(row);
+                return row;
+            }
+            assertThat(jdbc.queryForObject("SELECT payout_status FROM events_payouts WHERE payout_id = ?",
+                    String.class, payoutId)).isEqualTo("FAILED");
+            assertMasterUnchangedExceptStatus("PROCESSING", uuid);
+            jdbc.update("""
+                    INSERT INTO events_payouts_history
+                        (tran_date, payout_id, attempt_no, tran_uuid, tran_seq, tran_status,
+                         customer_no, event_product_id, payout_period_key, processed_by_type, processed_by_id,
+                         created_datetime, updated_datetime)
+                    SELECT tran_date, payout_id, attempt_no, tran_uuid, tran_seq, tran_status,
+                        customer_no, event_product_id, payout_period_key, processed_by_type, processed_by_id,
+                        created_datetime, updated_datetime
+                    FROM events_payouts_history WHERE payout_id = ? AND tran_seq = 1
+                    """, payoutId);
+            throw new AssertionError("MySQL 1062가 발생해야 합니다.");
+        }).when(history).save(any(EventPayoutHistory.class));
+        assertThat(reconcile(EXPIRES).outcome()).isEqualTo(OUTCOME_UNKNOWN);
+        assertProcessingWithoutPayment();
+        assertThat(reconcile(EXPIRES).reason()).isEqualTo(PROCESSING_EXPIRED);
+        assertMasterUnchangedExceptStatus("FAILED", uuid);
+        assertHistory(uuid, List.of("PROCESSING", "FAILED"));
+        assertNoPayment();
+    }
+
+    /**
+     * 실제 TCP에서 COMMIT 요청 전달 전이나 서버 OK 전달 전에 연결을 끊거나 응답을 보류한다.
+     * 연결을 끊지 않는 경우 해당 테스트 세션에서 소켓 읽기 제한을 줄여 실제 시간 초과를 발생시킨다.
+     * 모든 호출은 판정 불가를 반환하며 별도 연결은 미반영과 커밋 완료를 각각 관찰해야 한다.
+     */
+    @ParameterizedTest
+    @EnumSource(MysqlCommitFaultProxy.Mode.class)
+    void commitNetworkFailureReturnsUnknownWithoutRetry(MysqlCommitFaultProxy.Mode mode, CapturedOutput output)
+            throws Exception {
+        boolean committed = mode != MysqlCommitFaultProxy.Mode.BEFORE_COMMIT;
+        var fault = new AtomicReference<CompletableFuture<Boolean>>();
+        doAnswer(invocation -> {
+            EventPayoutHistory row = invocation.getArgument(0);
+            entityManager.persist(row);
+            long connectionId = jdbc.queryForObject("SELECT CONNECTION_ID()", Long.class);
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void beforeCommit(boolean readOnly) {
+                    if (mode == MysqlCommitFaultProxy.Mode.WITHHOLD_COMMIT_RESPONSE) {
+                        jdbc.execute((ConnectionCallback<Void>) connection -> {
+                            connection.setNetworkTimeout(Runnable::run, 1000);
+                            return null;
+                        });
+                    }
+                    fault.set(proxy.arm(connectionId, mode));
+                }
+            });
+            return row;
+        }).when(history).save(any(EventPayoutHistory.class));
+
+        var result = reconcile(EXPIRES);
+        assertThat(result.outcome()).isEqualTo(OUTCOME_UNKNOWN);
+        assertThat(result.payoutStatus()).isNull();
+        assertThat(fault.get().get(5, TimeUnit.SECONDS)).isEqualTo(committed);
+        assertThat(output).contains("08S01");
+        if (mode == MysqlCommitFaultProxy.Mode.WITHHOLD_COMMIT_RESPONSE) {
+            assertThat(output).contains("SocketTimeoutException: Read timed out");
+        }
+        Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+            assertMasterUnchangedExceptStatus(committed ? "FAILED" : "PROCESSING", uuid);
+            assertHistory(uuid, committed ? List.of("PROCESSING", "FAILED") : List.of("PROCESSING"));
+        });
+        verify(payouts, times(1)).findByIdForUpdateNoWait(payoutId);
+        verify(history, times(1)).save(any(EventPayoutHistory.class));
+        if (committed) {
+            assertThat(reconcile(EXPIRES).reason()).isEqualTo(VERIFIED_FAILED_UNPAID);
+            verify(history, times(1)).save(any(EventPayoutHistory.class));
+        }
+        assertNoPayment();
+    }
+
+    /**
+     * 여덟 지급 트랜잭션의 설정과 실제 TX4의 JDBC 기한·격리수준·소켓 제한값을 확인한다.
+     * DB 잠금 제한 및 네트워크 장애와 서로 독립된 설정을 구별해 제한값 오적용을 막는다.
+     */
+    @Test
+    void appliesTransactionDeadlinesAndConnectorSocketTimeout() throws Exception {
+        var transactionMethods = List.of(
+                PayoutClaimService.class.getMethod("claim", PayoutClaimAttempt.class),
+                PayoutClaimService.class.getMethod("findRecordedClaim", PayoutClaimAttempt.class, boolean.class),
+                PayoutRetryClaimService.class.getMethod("claim", String.class, long.class, UUID.class,
+                        Instant.class, PayoutClaimWrite.class),
+                PayoutRetryClaimService.class.getMethod("findRecordedClaim", String.class, long.class,
+                        PayoutClaimWrite.class),
+                PayoutExecutionService.class.getMethod("execute", PayoutClaimResult.class,
+                        PayoutExecutionService.CompletionObservation.class),
+                PayoutFailureService.class.getMethod("hasPaymentEvidence", UUID.class),
+                PayoutFailureService.class.getMethod("recordFailure", PayoutExecutionException.class,
+                        PayoutFailureService.CompletionObservation.class),
+                PayoutReconciliationTransaction.class.getMethod("reconcile", String.class, long.class, UUID.class,
+                        Instant.class, Integer.class, PayoutReconciliationTransaction.LockObservation.class));
+        assertThat(transactionMethods).allSatisfy(method -> {
+            var attributes = method.getAnnotation(Transactional.class);
+            assertThat(attributes.timeout()).isEqualTo(60);
+            assertThat(attributes.propagation()).isEqualTo(Propagation.REQUIRES_NEW);
+            assertThat(attributes.isolation()).isEqualTo(Isolation.READ_COMMITTED);
+            assertThat(attributes.readOnly()).isEqualTo(method.getName().equals("findRecordedClaim")
+                    || method.getName().equals("hasPaymentEvidence"));
+        });
+        assertThat(dataSource.getConnectionTimeout()).isEqualTo(30_000);
+        assertThat(dataSource.getDataSourceProperties()).containsEntry("socketTimeout", "180000");
+        assertThat(jdbc.execute((ConnectionCallback<Integer>) connection -> connection.getNetworkTimeout()))
+                .isEqualTo(180_000);
+        doAnswer(invocation -> {
+            var holder = (ConnectionHolder) TransactionSynchronizationManager.getResource(dataSource);
+            assertThat(holder).isNotNull();
+            assertThat(holder.hasTimeout()).isTrue();
+            assertThat(holder.getTimeToLiveInMillis()).isBetween(1L, 60_000L);
+            assertThat(jdbc.queryForObject("SELECT @@session.transaction_isolation", String.class))
+                    .isEqualTo("READ-COMMITTED");
+            assertThat(jdbc.queryForObject("SELECT @@session.time_zone", String.class)).isEqualTo("+00:00");
+            EventPayoutHistory row = invocation.getArgument(0);
+            entityManager.persist(row);
+            return row;
+        }).when(history).save(any(EventPayoutHistory.class));
+        assertThat(reconcile(EXPIRES).outcome()).isEqualTo(RETRY_ALLOWED);
+        verify(history).save(any(EventPayoutHistory.class));
+    }
+
+    private PayoutReconciliationResult reconcile(Instant receivedAt) {
+        return reconcile(receivedAt, uuid, null);
+    }
+
+    private PayoutReconciliationResult reconcile(Instant receivedAt, UUID targetUuid, Integer attemptNo) {
+        return reconciliation.reconcile(customer, payoutId, targetUuid, receivedAt, attemptNo);
+    }
+
+    private PayoutClaimResult claim() {
+        return new PayoutClaimResult(PayoutClaimResult.Outcome.CLAIMED, payoutId, uuid,
+                "PROCESSING", BUSINESS_DATE, 100L, 1);
+    }
+
+    private PayoutExecutionException rollbackEvidence() {
+        var observation = new PayoutExecutionService.CompletionObservation();
+        var transaction = new TransactionTemplate(transactions);
+        transaction.executeWithoutResult(status -> {
+            TransactionSynchronizationManager.registerSynchronization(observation);
+            status.setRollbackOnly();
+        });
+        return PayoutExecutionException.from(claim(), observation, new IllegalStateException("테스트 TX2 롤백"));
+    }
+
+    private void awaitMasterLockWait(int count) {
+        Awaitility.await("대기형 FOR UPDATE의 실제 InnoDB 잠금 대기")
+                .pollInterval(Duration.ofMillis(25)).atMost(Duration.ofSeconds(5)).until(() ->
+                        observer.queryForObject("""
+                                SELECT COUNT(DISTINCT waits.REQUESTING_THREAD_ID)
+                                FROM performance_schema.data_lock_waits waits
+                                JOIN performance_schema.data_locks locks
+                                    ON locks.ENGINE = waits.ENGINE
+                                    AND locks.ENGINE_LOCK_ID = waits.REQUESTING_ENGINE_LOCK_ID
+                                JOIN performance_schema.threads threads
+                                    ON threads.THREAD_ID = waits.REQUESTING_THREAD_ID
+                                WHERE locks.OBJECT_SCHEMA = DATABASE() AND locks.OBJECT_NAME = 'events_payouts'
+                                    AND locks.INDEX_NAME = 'PRIMARY' AND locks.LOCK_DATA = ?
+                                    AND LOWER(threads.PROCESSLIST_INFO) LIKE '%for update%'
+                                    AND LOWER(threads.PROCESSLIST_INFO) NOT LIKE '%nowait%'
+                                """, Integer.class, Long.toString(payoutId)) >= count);
+    }
+
+    private TransactionTemplate observerTransaction() {
+        return new TransactionTemplate(new JdbcTransactionManager(Objects.requireNonNull(observer.getDataSource())));
+    }
+
+    private void lockMaster(long id) {
+        observer.queryForObject("SELECT payout_id FROM events_payouts WHERE payout_id = ? FOR UPDATE",
+                Long.class, id);
+    }
+
+    private void lockAccountInTx4(String clause, AtomicReference<Integer> errorCode) {
+        try {
+            jdbc.queryForObject("SELECT account_no FROM accounts WHERE account_no = ? " + clause, String.class, debit);
+        } catch (DataAccessException failure) {
+            assertThat(failure.getMostSpecificCause()).isInstanceOfSatisfying(SQLException.class,
+                    sql -> errorCode.set(sql.getErrorCode()));
+            throw failure;
+        }
+    }
+
+    private void holdHistoryFlush(CountDownLatch flushed, CountDownLatch release) {
+        doAnswer(invocation -> {
+            EventPayoutHistory row = invocation.getArgument(0);
+            entityManager.persist(row);
+            entityManager.flush();
+            flushed.countDown();
+            await(release);
+            return row;
+        }).when(history).saveAndFlush(any(EventPayoutHistory.class));
+    }
+
+    private void verifyRealNowaitSql(List<String> exceptionPath, String jdbcMessage) {
+        String expectedSql = "select * from events_payouts where payout_id = " + payoutId + " for update nowait";
+        var statement = observer.queryForMap("""
+                SELECT THREAD_ID, EVENT_ID, SQL_TEXT, MYSQL_ERRNO, RETURNED_SQLSTATE, MESSAGE_TEXT
+                FROM performance_schema.events_statements_history
+                WHERE MYSQL_ERRNO = 3572 AND LOWER(SQL_TEXT) = ?
+                ORDER BY EVENT_ID DESC LIMIT 1
+                """, expectedSql);
+        assertThat(statement.get("RETURNED_SQLSTATE")).isEqualTo("HY000");
+        assertThat(statement.get("MESSAGE_TEXT")).isEqualTo(jdbcMessage);
+        var definition = observer.queryForMap("""
+                SELECT ERROR_NAME, SQL_STATE FROM performance_schema.events_errors_summary_global_by_error
+                WHERE ERROR_NUMBER = 3572
+                """);
+        assertThat(definition).containsEntry("ERROR_NAME", "ER_LOCK_NOWAIT").containsEntry("SQL_STATE", "HY000");
+        assertThat(observer.queryForObject("""
+                SELECT COUNT(*) FROM performance_schema.events_statements_history
+                WHERE THREAD_ID = ? AND EVENT_ID > ? AND LOWER(SQL_TEXT) = 'rollback' AND MYSQL_ERRNO = 0
+                """, Integer.class, statement.get("THREAD_ID"), statement.get("EVENT_ID"))).isPositive();
+        System.out.println("TX4 MySQL 증거 " + statement + " / 오류 정의 " + definition
+                + " / 외부에서 확인한 예외 체인 " + exceptionPath);
+    }
+
+    private void assertProcessingWithoutPayment() {
+        assertMasterUnchangedExceptStatus("PROCESSING", uuid);
+        assertHistory(uuid, List.of("PROCESSING"));
+        assertNoPayment();
+    }
+
+    private void assertBusy(PayoutReconciliationResult result, long expectedPayoutId, UUID expectedUuid) {
+        assertThat(result.outcome()).isEqualTo(PAYOUT_BUSY);
+        assertThat(result.reason()).isEqualTo(MASTER_LOCK_CONTENDED);
+        assertThat(result.customerMessage()).isEqualTo("지급 처리 중입니다. 잠시 후 다시 시도해 주세요.");
+        assertThat(result.payoutId()).isEqualTo(expectedPayoutId);
+        assertThat(result.targetUuid()).isEqualTo(expectedUuid);
+        assertThat(result.currentUuid()).isNull();
+        assertThat(result.attemptNo()).isNull();
+        assertThat(result.payoutStatus()).isNull();
+    }
+
+    private void assertCompletedPayment() {
+        assertThat(observer.queryForList("""
+                SELECT tran_amount FROM account_entries WHERE tran_uuid = ? ORDER BY tran_amount
+                """, Long.class, binary(uuid))).containsExactly(-100L, 100L);
+        assertThat(observer.queryForObject("SELECT balance FROM accounts WHERE account_no = ?", Long.class, debit))
+                .isEqualTo(9_900L);
+        assertThat(observer.queryForObject("SELECT balance FROM accounts WHERE account_no = ?", Long.class, credit))
+                .isEqualTo(600L);
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
+    }
+
+    private void assertReviewRecorded(PayoutReconciliationResult result, UUID currentUuid) {
+        assertThat(result.outcome()).isEqualTo(REVIEW_REQUIRED);
+        assertThat(result.payoutStatus()).isEqualTo("REVIEW_REQUIRED");
+        assertMasterUnchangedExceptStatus("REVIEW_REQUIRED", currentUuid);
+        assertHistory(currentUuid, List.of("PROCESSING", "REVIEW_REQUIRED"));
+        assertThat(observer.queryForObject("""
+                SELECT error_code FROM events_payouts_history WHERE tran_uuid = ? AND tran_seq = 2
+                """, String.class, binary(currentUuid))).isEqualTo("PAYOUT_LEDGER_INCONSISTENT");
+    }
+
+    private void assertMasterUnchangedExceptStatus(String state, UUID currentUuid) {
+        assertThat(observer.queryForMap("""
+                SELECT payout_status, payout_period_key, DATE_FORMAT(tran_date, '%Y-%m-%d') AS business_date,
+                    debit_account_no, credit_account_no, payout_amount, HEX(tran_uuid) AS uuid_hex
+                FROM events_payouts WHERE payout_id = ?
+                """, payoutId)).containsEntry("payout_status", state)
+                .containsEntry("payout_period_key", BUSINESS_DATE.toString())
+                .containsEntry("business_date", BUSINESS_DATE.toString())
+                .containsEntry("debit_account_no", debit)
+                .containsEntry("credit_account_no", credit)
+                .containsEntry("payout_amount", 100L)
+                .containsEntry("uuid_hex", currentUuid.toString().replace("-", "").toUpperCase(Locale.ROOT));
+    }
+
+    private List<String> historyStatuses(UUID attemptUuid) {
+        return observer.queryForList("""
+                SELECT tran_status FROM events_payouts_history
+                WHERE payout_id = ? AND tran_uuid = ? ORDER BY tran_seq
+                """, String.class, payoutId, binary(attemptUuid));
+    }
+
+    private void assertHistory(UUID attemptUuid, List<String> statuses) {
+        assertThat(historyStatuses(attemptUuid)).containsExactlyElementsOf(statuses);
+    }
+
+    private void assertNoPayment() {
+        assertThat(observer.queryForObject("SELECT COUNT(*) FROM account_entries WHERE account_no IN (?, ?)",
+                Long.class, debit, credit)).isZero();
+        assertThat(observer.queryForObject("SELECT balance FROM accounts WHERE account_no = ?", Long.class, debit))
+                .isEqualTo(10_000L);
+        assertThat(observer.queryForObject("SELECT balance FROM accounts WHERE account_no = ?", Long.class, credit))
+                .isEqualTo(500L);
+    }
+
+    private void markTerminal(String state) {
+        observer.update("""
+                UPDATE events_payouts SET payout_status = ?,
+                    completed_datetime = CASE WHEN ? = 'COMPLETED' THEN processing_started_datetime END
+                WHERE payout_id = ?
+                """, state, state, payoutId);
+        insertHistory(payoutId, uuid, 1, 2, state, BUSINESS_DATE.toString());
+    }
+
+    private long insertPayout(LocalDate date, UUID attemptUuid) {
+        return insertKey("""
+                INSERT INTO events_payouts (event_id, event_product_id, customer_no, payout_period_key,
+                    debit_account_no, credit_account_no, tran_uuid, tran_date, payout_amount, payout_status,
+                    processing_started_datetime, created_datetime, updated_datetime)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 100, 'PROCESSING',
+                    '2026-11-24 14:55:00.123456', '2026-11-24 14:55:00.123456', '2026-11-24 14:55:00.123456')
+                """, eventId, productId, customer, date.toString(), debit, credit, binary(attemptUuid), date);
+    }
+
+    private void insertHistory(long id, UUID attemptUuid, int attemptNo, int sequence, String state, String period) {
+        observer.update("""
+                INSERT INTO events_payouts_history
+                    (tran_date, payout_id, attempt_no, tran_uuid, tran_seq, tran_status, customer_no,
+                     event_product_id, payout_period_key, processed_by_type, processed_by_id,
+                     created_datetime, updated_datetime)
+                SELECT tran_date, payout_id, ?, ?, ?, ?, customer_no, event_product_id, ?, 'SYSTEM', 'TEST',
+                    UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)
+                FROM events_payouts WHERE payout_id = ?
+                """, attemptNo, binary(attemptUuid), sequence, state, period, id);
+    }
+
+    private void insertEntry(UUID attemptUuid, String accountNo, String owner, String type, long amount,
+                             LocalDate date, int sequence) {
+        observer.update("""
+                INSERT INTO account_entries (account_no, tran_date, tran_seq, tran_type, tran_amount,
+                    customer_no, tran_uuid, created_datetime, updated_datetime)
+                VALUES (?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                """, accountNo, date, sequence, type, amount, owner, binary(attemptUuid));
+    }
+
+    private void insertAccount(String account, String owner, long balance) {
+        observer.update("""
+                INSERT INTO customers (customer_no, join_date, status, created_datetime, updated_datetime)
+                VALUES (?, '2026-11-01', 'ACTIVE', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                """, owner);
+        observer.update("""
+                INSERT INTO accounts (account_no, customer_no, account_open_date, account_type, status, balance,
+                    created_datetime, updated_datetime)
+                VALUES (?, ?, '2026-11-01', 'DEMAND', 'ACTIVE', ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                """, account, owner, balance);
+    }
+
+    private long insertKey(String sql, Object... parameters) {
+        var key = new GeneratedKeyHolder();
+        observer.update(connection -> {
+            var statement = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS);
+            for (int i = 0; i < parameters.length; i++) {
+                statement.setObject(i + 1, parameters[i]);
+            }
+            return statement;
+        }, key);
+        return Objects.requireNonNull(key.getKey()).longValue();
+    }
+
+    private byte[] binary(UUID value) {
+        return ByteBuffer.allocate(16).putLong(value.getMostSignificantBits()).putLong(value.getLeastSignificantBits())
+                .array();
+    }
+}

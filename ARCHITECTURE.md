@@ -1,6 +1,6 @@
 # Event Payout System — Architecture (A안)
 
-> 기준: 2026-11-22, GitHub `main` PR #2 병합 이후. **구현 완료와 설계 예정은 구분한다.**
+> 기준: GitHub `main` PR #9 병합 커밋 `de75145` 및 Step 8-1 작업 브랜치. **구현 완료와 설계 예정은 구분한다.**
 > 이 문서는 개인 Spring Boot 포트폴리오의 설계 기준이며, 과거 은행 실무의 Oracle/XA 구조를 그대로 사용한다고 주장하지 않는다.
 
 ## 1. 목표 및 현재 형상
@@ -14,7 +14,8 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - **Step 7-2:** 지급 TX2 원자적 이체·완료 및 실행 결과 구분.
 - **Step 7-3:** 미지급을 재검증한 TX3 실패 확정 및 원래 TX2 결과 보존.
 - **Step 7-4:** 명시적 FAILED 고객 재거래 선점과 시도번호를 사용하는 TX2·TX3.
-- **PLANNED:** COMMIT 불명확 결과 대사, Codex 변경 검증 루프.
+- **Step 8-1:** 고객 요청 기반의 내부 TX4 대사·상태 기록 및 지급 트랜잭션별 timeout.
+- **PLANNED:** Step 8-2 고객 요청 경로 연결, Codex 변경 검증 루프.
 - **범위 밖:** Redis/Kafka/Outbox, AWS, 분개·배치 정산 기반 재설계. 추가하려면 사용자 승인 필요.
 
 ## 2. 불변조건
@@ -52,7 +53,7 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - 내부 진입점은 `NEVER`, 별도 선점 빈은 `REQUIRES_NEW / READ_COMMITTED`. 서버가 `EVENT_PAYOUT_DAILY_PRODUCT_ID`로 지정한 DAILY 상품을 사용한다. 기존 업무키는 결과를 조회하고, 신규 후보만 시간과 자격을 검증한다.
 - 최초 요청이면 새 UUID와 PROCESSING 마스터 및 이력(`attempt_no=1`, `tran_seq=1`) INSERT 후 COMMIT.
 - 고객 ROW 배타 잠금 없이 DB 업무 UNIQUE로 선점한다. 동시 최초 후보는 각각 추첨할 수 있으며 커밋된 금액만 유효하다. 해당 UNIQUE 충돌은 TX1 종료 후 별도 조회로 확인한다.
-- FAILED 이후 실제 미지급이 확인된 별도 고객 재요청 실행은 후속 단계다. 접수 시간 창과 최초 금액·기간키·거래일 보존 정책을 적용한다.
+- FAILED 지급의 명시적 고객 재요청에는 아래 Step 7-4의 접수 시간 및 최초 지급 조건을 적용한다.
 - **TX1 COMMIT 응답 유실/결과 불명확:** 동일 업무키로 기존 마스터·UUID·첫 PROCESSING 이력의 존재와 일관성을 먼저 조회한다. 사전 확인 없이 새 마스터를 INSERT하거나 같은 지급 시도를 자동 재실행/중복 TX2 호출하지 않는다. 일치하는 마스터와 최초 이력이 확인되면 기존 건으로 반환하고, 행이 없거나 조회가 실패하면 결과 보류를 반환한다. 별도 영속 관리나 운영 처리는 Step 7-1 범위 밖이다.
 - `hasInitialHistory()`는 마스터의 현재 UUID에 대해 `attempt_no=1`, `tran_seq=1`, `PROCESSING` 이력을 확인하는 최초 선점 전용 검사다. FAILED 재거래의 불명확 결과를 조회할 때는 해당 시도의 UUID·시도번호와 순번 1의 PROCESSING 이력을 일치시켜야 한다. 최초 시도 전용 검사를 그대로 적용하면 정상 커밋된 재거래도 보류될 수 있다.
 
@@ -86,24 +87,46 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - **오류 후처리 분기:** `catch (RuntimeException)` 등으로 포착한 모든 오류를 기계적으로 TX3로 넘기지 않는다. TX2가 Spring 트랜잭션 프록시 경계를 완전히 빠져나왔는지, 실패한 거래의 전체 ROLLBACK이 확정되었는지, COMMIT 결과를 알 수 있는지 구분한다. TX3를 수행하더라도 마스터 UUID·상태 재검증 실패 시 FAILED를 덮어쓰지 않는다.
 - 호출자는 원래 TX2 예외와 별도의 실패 기록 결과를 읽는다. `RECORDED`는 TX3 정상 커밋이다. `REJECTED`는 검증 불일치 또는 지급 흔적 발견이다. `UNAVAILABLE`은 조회·기록 장애로 실패가 기록되지 않은 경우이며, `OUTCOME_UNKNOWN`은 TX3 쓰기의 커밋 결과를 확인할 수 없는 경우다. TX2 자체가 불명확하면 TX3는 `NOT_ATTEMPTED`다. 검증 거부·장애·불명확 결과는 지급 ID와 UUID를 기준으로 필요한 후속 대사에서 확인하며 자동 재이체 및 재기록은 하지 않는다.
 
-**Step 8 — 미완료 거래 대사 (PLANNED)**
-- 동일 UUID의 `account_entries` 출금/입금 쌍, 날짜, 계좌, 금액을 검사하고 TX2 진행·잠금 상태를 고려하여 결과 확정.
-- 대사는 **새 금융거래를 실행하지 않는다.**
+**TX4 — 고객 요청 기반 지급 대사 (Step 8-1)**
 
-## 4. 지급상태 전이와 장애 분류 (Step 7 설계 기준)
+- `PayoutReconciliationService`의 내부 `NEVER` 진입점에 검증된 고객번호, 지급 ID, 대상 UUID, 접수 `Instant` 및 가능한 경우 예상 시도번호를 넘긴다. 별도 Spring 프록시의 쓰기 가능 `REQUIRES_NEW / READ_COMMITTED` TX4는 최초 마스터 조회에 `SELECT * FROM events_payouts WHERE payout_id = ? FOR UPDATE NOWAIT`를 사용한다. TX2·TX3·재선점은 동일 마스터를 기존 대기형 `FOR UPDATE`로 잠근다. TX4의 계좌 및 이력 조회는 일반 읽기이며, TX2는 마스터 잠금 다음에 계좌번호 오름차순으로 계좌를 잠근다.
+- 잠금 타임아웃 QueryHint의 SQL 변환은 JPA 제공자와 Dialect에 의존한다. 이 경로는 MySQL의 NOWAIT 구문을 명시하는 Native Query를 사용하고, 실제 SQL은 MySQL `performance_schema`에서 검사한다.
+- 최초 NOWAIT 조회 실패는 예외를 재전파해 TX4를 롤백한다. 외부 서비스는 Spring의 롤백 완료 통지, 최초 조회에서 나온 동일 예외와 JDBC 원인·연결 예외의 vendor code 3572를 모두 확인할 때 `PAYOUT_BUSY`를 반환한다. 별도 JDBC 오류, 연결 장애 또는 종료 경로 오류가 있으면 결과는 `OUTCOME_UNKNOWN`이다. 경합 메시지는 “지급 처리 중입니다. 잠시 후 다시 시도해 주세요.”이며, 경합으로 종료된 호출은 상태 변경, 이력 기록, 자동 재실행·재선점·이체로 이어지지 않는다.
+- 소유권·UUID·상태를 확인하고, PROCESSING은 해당 시도의 UTC 시작시각에서 접수 시각까지 600초 이상일 때 대사한다. 이전 시도의 시작시각과 최초 KST 업무일은 만료 계산에 사용하지 않는다.
+- 마스터와 전체 HISTORY의 지급 ID·업무키·업무일, UUID와 ATTEMPT_NO의 일대일 대응, 최초 PROCESSING #1, 최신 상태와 이전 시도 FAILED를 확인한다. TRAN_SEQ는 엄격히 증가해야 하며 중간 누락을 허용한다. 다른 지급 마스터와 이력이 해당 UUID를 공유하는지도 확인한다.
+- 모든 시도의 ACCOUNT_ENTRIES를 UUID만으로 조회한다. 정상 입출금은 DEBIT·CREDIT 각 1건과 최초 거래일, 일치하는 양쪽 계좌·소유자·고객, 정확한 금액·부호로 확인한다. 계좌잔액은 대사 판정 근거에 포함하지 않는다.
+- 아래 판정에 따라 현재 시도의 상태를 변경하며, 마스터 UPDATE와 기존 UUID·ATTEMPT_NO에 최신 TRAN_SEQ + 1의 HISTORY INSERT를 함께 커밋한다. 기록시각은 UTC다. 기존 거래 조건과 과거 이력은 보존한다. REVIEW_REQUIRED 기록은 현재 UUID·시도번호에 모순이 없고 최초 이력부터 안전하게 이어 쓸 수 있을 때만 허용한다. 격리 이력에는 `PAYOUT_LEDGER_INCONSISTENT`와 처리 주체 `SYSTEM / PAYOUT_RECONCILIATION`을 기록한다.
+- `RETRY_ALLOWED`는 TX4 커밋이 정상 반환되거나 별도의 대사 요청에서 이미 커밋된 FAILED와 전체 미지급을 확인한 경우의 결과다. 다음 명시적 재거래는 기존 TX1이 독립 검증한다. TX4는 그 밖의 조회·잠금·커밋 오류를 `OUTCOME_UNKNOWN`으로 반환한다. 이상거래 판정과 저장된 지급 상태는 별도 값으로 반환한다.
+
+| 잠금 후 확인한 조건 | 대사 결과 | 지급 상태 |
+|---|---|---|
+| COMPLETED, 정상 이력 및 정확한 입출금 쌍, 이전 시도 미지급 | ALREADY_COMPLETED | 유지 |
+| FAILED, 정상 이력 및 전체 시도 미지급 | RETRY_ALLOWED | 유지 |
+| PROCESSING, 접수 기준 600초 미만 | STILL_PROCESSING | 유지 |
+| PROCESSING, 600초 이상, 정상 검증 및 전체 시도 미지급 | RETRY_ALLOWED | FAILED, `PAYOUT_PROCESSING_EXPIRED` 이력 추가 |
+| 만료 PROCESSING에서 자금 이동 흔적 또는 정합성 오류 | REVIEW_REQUIRED | 안전한 이력 추가가 가능하면 REVIEW_REQUIRED |
+| COMPLETED·FAILED의 정합성 오류 또는 기존 REVIEW_REQUIRED | REVIEW_REQUIRED | 유지 |
+| 현재 UUID 변경 또는 확인된 예상 시도번호 불일치 | ATTEMPT_CHANGED | 유지 |
+| 최초 NOWAIT의 MySQL 3572 및 정상 롤백 | PAYOUT_BUSY | 유지 |
+| 그 밖의 잠금·조회 오류 또는 트랜잭션 종료 확인 실패 | OUTCOME_UNKNOWN | 재거래 승인 보류 |
+
+- 지급 관련 독립 트랜잭션 여덟 메서드(TX1 최초·재선점, TX2, TX3, 독립 확인 3개 및 TX4)에 각 60초를 설정한다. Hikari 커넥션 획득 대기는 30,000ms, Connector/J 소켓 읽기 timeout은 180,000ms다. Spring 트랜잭션 기한, 풀 대기, 소켓 읽기와 InnoDB 잠금 대기는 별개이며 정확한 종료 시각이나 실패 확정을 보장하지 않는다.
+- Step 8-2에서 기존 고객 요청 경로와 연결한다. 이전에 검토한 감시 배치 및 별도 운영자 상태 전이는 이 단계의 구현 범위 밖이다.
+
+## 4. 지급상태 전이와 장애 분류
 
 | 현재 상태 | 다음 상태 | 처리 책임 | 허용 조건 |
 |---|---|---|---|
 | 원장 없음 | PROCESSING | TX1 | 새로운 업무키 선점·최초 이력 원자적 INSERT 및 COMMIT |
 | PROCESSING | COMPLETED | TX2 | 동일 UUID의 계좌 이체·완료 원장을 단일 COMMIT |
 | PROCESSING | FAILED | TX3 | **동일 UUID의 전체 TX2 ROLLBACK 및 미지급 확정** |
-| PROCESSING | REVIEW_REQUIRED | 대사/후속처리 | 현재 실행 중 TX2가 아님을 확인하고 결과 확정 불가능 |
+| PROCESSING | FAILED | TX4 | 현재 시도 만료, 잠금 아래 정상 이력과 미지급 확인 후 실행 권한 종결 |
+| PROCESSING | REVIEW_REQUIRED | TX4 | 만료 이후 이상 발견 및 현재 시도에 안전한 후속 이력 기록 가능 |
 | FAILED | PROCESSING | 별도 고객 TX1 | 이전 미지급 검증, 새 UUID·증가한 `attempt_no`, 같은 업무키 마스터 재사용 |
-| REVIEW_REQUIRED | COMPLETED 또는 FAILED | 대사/운영 판단 | 자금 이동과 기존 UUID의 증거를 확인하고 상태 확정 |
+| REVIEW_REQUIRED | COMPLETED 또는 FAILED | 운영 판단 (후속 범위) | 별도 승인·구현 필요 |
 | COMPLETED | PROCESSING/FAILED | **금지** | 지급완료 후 자동 재시도·실패 상태 덮어쓰기 금지 |
 
-- 위 표는 **이미 합의한 정책의 구현 가이드**이며, 모든 상태 전이는 마스터 잠금 및 UUID·이력 순번의 일관성을 전제로 한다. 대사·운영 판단의 세부 API/권한/스케줄은 Step 8의 후속 결정 사항이다.
-- `PROCESSING` 상태가 오래 지속된다는 이유만으로 FAILED나 REVIEW_REQUIRED로 즉시 전환하지 않는다. 진행 중인 TX2와 COMMIT 불확실성을 먼저 배제한다.
+- TX4에서 만료는 대사 진입 조건이다. FAILED 전이는 같은 마스터 잠금 아래 전체 시도의 미지급을 검증하고 기존 시도의 실행 권한을 종료한다. TX3는 기존대로 TX2 전체 롤백 확인이 필요하다.
 
 | 오류·결과 | 권장 처리 |
 |---|---|
@@ -128,7 +151,7 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - 계좌 잠금 경합·Hot Row에 대한 실제 TPS, p95, DB 잠금 대기 측정은 별도 검증.
 - 기존 수신 이체 회귀 테스트 유지 및 전체 Gradle 테스트 실제 실행 로그 확보.
 
-- 그룹별 채번: 동일 계좌·일자 동시 이체 시 순번 중복 없음, FAILED 동시 재요청 시 하나의 새 시도만 선점 및 ATTEMPT_NO 중복 없음, TX2/TX3/대사 경합 시 UUID별 TRAN_SEQ 중복 및 잘못된 상태 전이 없음. 이전 UUID의 지연 처리 방지, 외부 TX2 격리수준·최신 MAX 조회도 실제 MySQL 통합 테스트로 확인한다(Step 8 대사 테스트는 해당 단계에서 수행).
+- 그룹별 채번: 동일 계좌·일자 동시 이체 시 순번 중복 없음, FAILED 동시 재요청 시 하나의 새 시도만 선점 및 ATTEMPT_NO 중복 없음, TX2/TX3/대사 경합 시 UUID별 TRAN_SEQ 중복 및 잘못된 상태 전이 없음. 이전 UUID의 지연 처리 방지, 외부 TX2 격리수준·최신 MAX 조회도 실제 MySQL 통합 테스트로 확인한다.
 
 ## 6. 설계와 구현의 차이
 

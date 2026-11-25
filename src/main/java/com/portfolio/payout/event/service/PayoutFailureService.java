@@ -38,12 +38,12 @@ class PayoutFailureService {
         this.clock = clock;
     }
 
-    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, readOnly = true)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, readOnly = true, timeout = 60)
     public boolean hasPaymentEvidence(UUID uuid) {
         return entries.existsByTranUuid(uuid);
     }
 
-    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, timeout = 60)
     public PayoutExecutionException.FailureRecordOutcome recordFailure(
             PayoutExecutionException executionFailure, CompletionObservation observation) {
         if (executionFailure.getOutcome() != ROLLED_BACK) {
