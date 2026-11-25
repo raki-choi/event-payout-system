@@ -16,10 +16,16 @@ public final class PayoutExecutionException extends RuntimeException {
         DEADLOCK, LOCK_TIMEOUT, OTHER
     }
 
+    /** 원래 TX2 결과와 별도로 보고하는 실패 기록 경로의 결과다. */
+    public enum FailureRecordOutcome {
+        NOT_ATTEMPTED, RECORDED, REJECTED, UNAVAILABLE, OUTCOME_UNKNOWN
+    }
+
     private final long payoutId;
     private final UUID tranUuid;
     private final Outcome outcome;
     private final Reason reason;
+    private FailureRecordOutcome failureRecordOutcome = FailureRecordOutcome.NOT_ATTEMPTED;
 
     private PayoutExecutionException(PayoutClaimResult claim, Outcome outcome, Reason reason, Throwable cause) {
         super("지급 실행 결과: " + outcome + " (" + reason + ")", cause);
@@ -55,4 +61,9 @@ public final class PayoutExecutionException extends RuntimeException {
     public UUID getTranUuid() { return tranUuid; }
     public Outcome getOutcome() { return outcome; }
     public Reason getReason() { return reason; }
+    public FailureRecordOutcome getFailureRecordOutcome() { return failureRecordOutcome; }
+
+    void reportFailureRecordOutcome(FailureRecordOutcome outcome) {
+        this.failureRecordOutcome = outcome;
+    }
 }

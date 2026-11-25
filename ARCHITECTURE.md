@@ -12,7 +12,8 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - **PR #2:** `DepositTransferRetryService`와 해당 테스트 삭제. **금융거래의 자동 데드락 재시도는 사용하지 않는다.**
 - **Step 7-1:** 일일 캐시 최초 지급 선점 TX1과 UTC 런타임 설정. TX1은 계좌이체를 호출하지 않는다.
 - **Step 7-2:** 지급 TX2 원자적 이체·완료 및 실행 결과 구분.
-- **PLANNED:** 지급 TX3 서비스, FAILED 재거래, COMMIT 불명확 결과 대사, Codex 변경 검증 루프.
+- **Step 7-3:** 미지급을 재검증한 TX3 실패 확정 및 원래 TX2 결과 보존.
+- **PLANNED:** FAILED 재거래, COMMIT 불명확 결과 대사, Codex 변경 검증 루프.
 - **범위 밖:** Redis/Kafka/Outbox, AWS, 분개·배치 정산 기반 재설계. 추가하려면 사용자 승인 필요.
 
 ## 2. 불변조건
@@ -67,14 +68,15 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - 데드락이면 TX2 전체를 ROLLBACK한 뒤 종료. 반복문, 백오프, `@Retryable`, 기존 삭제된 RetryService의 재도입 금지.
 - 호출 본문의 오류와 전체 롤백이 함께 확인되면 호출자에게 ROLLED_BACK을 보고한다. 커밋 경로 오류 또는 완료 여부가 불명확하면 OUTCOME_UNKNOWN을 보고한다. 1213과 1205는 원인으로 구분하며 Step 7-2에서는 두 결과 모두 실패 이력을 작성하거나 이체를 재실행하지 않는다.
 
-**TX3 — 확정 오류 후처리 (PLANNED)**
-- 오케스트레이터는 TX2의 트랜잭션 경계가 완전히 종료된 뒤 오류를 해석한다.
-- **전체 ROLLBACK과 미지급이 확실할 때만** 새 독립 트랜잭션에서 마스터 잠금, UUID/상태 재검증 후 FAILED 및 동일 UUID의 FAILED 이력을 COMMIT.
+**TX3 — 확정 오류 후처리 (Step 7-3)**
+- 오케스트레이터는 TX2 프록시가 종료되고 `ROLLED_BACK`으로 판정된 뒤 주 DB의 독립 조회에서 해당 UUID의 계좌 원장 흔적을 확인한다. 흔적이 없을 때만 별도 빈의 `REQUIRES_NEW / READ_COMMITTED` TX3를 시작한다.
+- TX3는 TX2와 같은 지급 마스터 행을 잠근다. 현재 UUID의 최초 이력은 `tran_seq=1`, `attempt_no=1`, PROCESSING이어야 한다. 동일 UUID의 모든 이력이 현재 시도·업무키·업무일과 일치하는 PROCESSING인지 확인한다. 과거 COMPLETED·FAILED·REVIEW_REQUIRED 이력이나 계좌 원장 흔적이 한 건이라도 있으면 실패 확정을 거부한다. 검증 성공 시 기존 이력을 보존하고 마지막 `tran_seq + 1`에 FAILED 이력을 INSERT한 뒤 마스터 변경과 함께 커밋한다.
+- 마스터의 최초 접수 시각, 거래일, 금액과 계좌는 유지한다. 실패 확정 UTC 시각과 실제 TX2 분류에 대응하는 제한된 코드·메시지를 저장한다.
 - `ROLLED_BACK`은 **이번 TX2 호출**의 롤백을 뜻한다. 이미 완료된 지급에 예전 CLAIMED를 전달해도 현재 호출은 상태 검증에서 롤백될 수 있다. TX3는 이 결과만으로 FAILED를 확정할 수 없다. 잠긴 마스터가 동일 UUID의 PROCESSING이며 최신 이력과 일치하는지 확인하고, 해당 UUID의 계좌 원장을 대조해 미지급을 확정해야 한다. 기존 COMPLETED 마스터·이력이나 지급 증거가 있으면 FAILED를 기록하지 않는다.
 - MySQL 1213(데드락)은 보통 희생 트랜잭션 전체가 롤백되지만, MySQL 1205(잠금 대기 초과)는 기본 동작에서 문장만 롤백될 수 있다. 예외 종류만 보고 TX3 진입하지 말고 Spring의 실제 전체 트랜잭션 종료를 보장할 것.
 - COMMIT 불명확, DB 연결 단절: TX3 즉시 FAILED 금지. 기존 UUID 대사·REVIEW_REQUIRED 후보로 관리.
 - **오류 후처리 분기:** `catch (RuntimeException)` 등으로 포착한 모든 오류를 기계적으로 TX3로 넘기지 않는다. TX2가 Spring 트랜잭션 프록시 경계를 완전히 빠져나왔는지, 실패한 거래의 전체 ROLLBACK이 확정되었는지, COMMIT 결과를 알 수 있는지 구분한다. TX3를 수행하더라도 마스터 UUID·상태 재검증 실패 시 FAILED를 덮어쓰지 않는다.
-- TX3 자체 실패 시 TX1 PROCESSING은 남아 있을 수 있으므로 대사 대상에 포함.
+- 호출자는 원래 TX2 예외와 별도의 실패 기록 결과를 읽는다. `RECORDED`는 TX3 정상 커밋이다. `REJECTED`는 검증 불일치 또는 지급 흔적 발견이다. `UNAVAILABLE`은 조회·기록 장애로 실패가 기록되지 않은 경우이며, `OUTCOME_UNKNOWN`은 TX3 쓰기의 커밋 결과를 확인할 수 없는 경우다. TX2 자체가 불명확하면 TX3는 `NOT_ATTEMPTED`다. 검증 거부·장애·불명확 결과는 지급 ID와 UUID를 기준으로 필요한 후속 대사에서 확인하며 자동 재이체 및 재기록은 하지 않는다.
 
 **Step 8 — 미완료 거래 대사 (PLANNED)**
 - 동일 UUID의 `account_entries` 출금/입금 쌍, 날짜, 계좌, 금액을 검사하고 TX2 진행·잠금 상태를 고려하여 결과 확정.
