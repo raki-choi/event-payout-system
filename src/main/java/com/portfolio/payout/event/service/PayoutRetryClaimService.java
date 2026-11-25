@@ -17,7 +17,6 @@ import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Comparator;
 import java.util.HashSet;
-import java.util.List;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -43,7 +42,7 @@ class PayoutRetryClaimService {
         this.eligibility = eligibility;
     }
 
-    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, timeout = 60)
     public PayoutClaimResult claim(String customerNo, long payoutId, UUID failedUuid, Instant receivedAt,
                                   PayoutClaimWrite write) {
         PayoutEligibilityPolicy.verifyWindow(LocalDateTime.ofInstant(receivedAt, BUSINESS_ZONE));
@@ -67,7 +66,7 @@ class PayoutRetryClaimService {
         return PayoutClaimResult.from(CLAIMED, payout, nextAttemptNo);
     }
 
-    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, readOnly = true)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, readOnly = true, timeout = 60)
     public PayoutClaimResult findRecordedClaim(String customerNo, long payoutId, PayoutClaimWrite write) {
         return payouts.findById(payoutId)
                 .filter(row -> row.getCustomerNo().equals(customerNo) && row.getTranUuid().equals(write.candidateUuid()))
@@ -91,7 +90,7 @@ class PayoutRetryClaimService {
             var rows = attempt.getValue();
             rows.sort(Comparator.comparing(EventPayoutHistory::getTranSeq));
             UUID uuid = rows.getFirst().getTranUuid();
-            if (attempt.getKey() != expectedAttempt || !uuids.add(uuid) || !isFailedHistory(payout, rows, uuid)) {
+            if (attempt.getKey() != expectedAttempt || !uuids.add(uuid) || !PayoutAttemptHistory.hasStatus(payout, rows, uuid, "FAILED")) {
                 throw inconsistentHistory();
             }
             expectedAttempt = Math.incrementExact(expectedAttempt);
@@ -104,24 +103,6 @@ class PayoutRetryClaimService {
             throw new IllegalStateException("기존 지급 시도에 계좌 원장이 존재합니다.");
         }
         return expectedAttempt;
-    }
-
-    private boolean isFailedHistory(EventPayout payout, List<EventPayoutHistory> rows, UUID uuid) {
-        if (rows.size() < 2 || rows.getFirst().getTranSeq() != 1) {
-            return false;
-        }
-        int previousSequence = 0;
-        for (int index = 0; index < rows.size(); index++) {
-            var row = rows.get(index);
-            int sequence = row.getTranSeq();
-            String expectedStatus = index == rows.size() - 1 ? "FAILED" : "PROCESSING";
-            if (sequence <= previousSequence || !expectedStatus.equals(row.getTranStatus())
-                    || !uuid.equals(row.getTranUuid()) || !PayoutAttemptHistory.matchesPayout(payout, row)) {
-                return false;
-            }
-            previousSequence = sequence;
-        }
-        return true;
     }
 
     private IllegalStateException inconsistentHistory() {

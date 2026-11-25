@@ -9,6 +9,7 @@ import org.springframework.data.repository.query.Param;
 import jakarta.persistence.LockModeType;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -24,6 +25,10 @@ public interface EventPayoutRepository extends JpaRepository<EventPayout, Long> 
     @Query("select p from EventPayout p where p.payoutId = :payoutId")
     Optional<EventPayout> findByIdForUpdate(@Param("payoutId") Long payoutId);
 
+    // TX4의 최초 마스터 조회는 MySQL 행 잠금 경합 시 즉시 종료한다.
+    @Query(value = "select * from events_payouts where payout_id = :payoutId for update nowait", nativeQuery = true)
+    Optional<EventPayout> findByIdForUpdateNoWait(@Param("payoutId") Long payoutId);
+
     List<EventPayout> findByEventIdAndEventProductIdAndTranDate(
             Long eventId, Long eventProductId, LocalDate tranDate);
 
@@ -32,4 +37,6 @@ public interface EventPayoutRepository extends JpaRepository<EventPayout, Long> 
             String payoutStatus, LocalDateTime before);
 
     List<EventPayout> findByTranUuid(UUID tranUuid);
+
+    boolean existsByTranUuidInAndPayoutIdNot(Collection<UUID> uuids, Long payoutId);
 }

@@ -49,6 +49,8 @@ public interface AccountEntryRepository
             @Param("tranDate") LocalDate tranDate
     );
 
+    List<AccountEntry> findByTranUuidIn(Collection<UUID> uuids);
+
     boolean existsByTranUuid(UUID uuid);
     boolean existsByTranUuidIn(Collection<UUID> uuids);
 }
