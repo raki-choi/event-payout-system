@@ -45,6 +45,8 @@ import static com.portfolio.payout.event.service.PayoutClaimResult.Outcome.CLAIM
 import static com.portfolio.payout.event.service.PayoutClaimResult.Outcome.COMPLETED;
 import static com.portfolio.payout.event.service.PayoutClaimResult.Outcome.EXISTING;
 import static com.portfolio.payout.event.service.PayoutClaimResult.Outcome.OUTCOME_PENDING;
+import static com.portfolio.payout.event.service.PayoutExecutionException.FailureRecordOutcome.NOT_ATTEMPTED;
+import static com.portfolio.payout.event.service.PayoutExecutionException.FailureRecordOutcome.RECORDED;
 import static com.portfolio.payout.event.service.PayoutExecutionException.Outcome.OUTCOME_UNKNOWN;
 import static com.portfolio.payout.event.service.PayoutExecutionException.Outcome.ROLLED_BACK;
 import static com.portfolio.payout.event.service.PayoutExecutionException.Reason.DEADLOCK;
@@ -188,7 +190,7 @@ class PayoutExecutionIntegrationTest {
      * <p><strong>목적</strong> 이체 호출이 끝난 뒤 마스터 완료 전에 생긴 업무 오류의 롤백 범위를 검증한다.</p>
      * <p><strong>검증 배경</strong> 이체 SQL이 DB에 전달돼도 외부 TX2가 실패하면 전체 이체를 되돌려야 한다.</p>
      * <p><strong>사전 조건</strong> 완료 시각을 계산하는 Clock 호출 시점에 이체가 보이는지 확인하고 예외를 주입한다.</p>
-     * <p><strong>기대 결과</strong> ROLLED_BACK이 반환되며 TX1 최초 선점은 유지되고 잔액·계좌원장·완료 이력은 남지 않는다.</p>
+     * <p><strong>기대 결과</strong> TX2 ROLLED_BACK과 TX3 RECORDED를 보고한다. 최초 이력은 보존되고 잔액과 계좌원장은 원복된다.</p>
      * <p><strong>정합성 위험</strong> 이체가 먼저 확정되면 완료 상태가 없는 지급으로 운영 대사가 꼬일 수 있다.</p>
      */
     @Test
@@ -199,13 +201,13 @@ class PayoutExecutionIntegrationTest {
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM account_entries WHERE account_no IN (?, ?)",
                     Integer.class, debit, credit)).isEqualTo(2);
             throw new IllegalStateException("injected after transfer");
-        });
+        }).thenReturn(RECEPTION);
 
         // When. REQUIRED 이체가 끝난 TX2 본문에서 업무 오류를 발생시킨다.
         var error = assertThrows(PayoutExecutionException.class, () -> service.requestCheckIn(customer));
 
-        // Then. 실제 TX2 종료 이후 외부 DB 연결에서 TX1만 남아 있는지 확인한다.
-        assertRolledBack(error, OTHER, 10000);
+        // Then. 실제 TX2 변경은 철회되고 최초 이력 뒤에 별도 실패 이력만 남는다.
+        assertFailedAfterRollback(error, OTHER, "TX2_ROLLED_BACK");
         verify(transfers).transfer(any());
     }
 
@@ -213,7 +215,7 @@ class PayoutExecutionIntegrationTest {
      * <p><strong>목적</strong> 마스터·완료 이력까지 flush한 뒤에도 네 변경을 모두 되돌릴 수 있는지 확인한다.</p>
      * <p><strong>검증 배경</strong> flush는 같은 트랜잭션에 SQL을 보내며 커밋을 대신하지 않는다.</p>
      * <p><strong>사전 조건</strong> 완료 이력을 실제 MySQL에 flush한 후 같은 연결에서 완료 상태를 확인한다.</p>
-     * <p><strong>기대 결과</strong> 주입한 예외로 TX2 전체가 롤백되며 TX1의 마스터와 첫 이력만 보존된다.</p>
+     * <p><strong>기대 결과</strong> TX2의 완료 변경은 모두 롤백된다. TX3 커밋 전에는 TX1만 보이고 이후 실패 이력이 추가된다.</p>
      * <p><strong>정합성 위험</strong> 커밋되지 않은 완료 이력 또는 잔액 변경이 부분 반영될 수 있다.</p>
      */
     @Test
@@ -230,7 +232,7 @@ class PayoutExecutionIntegrationTest {
         var error = assertThrows(PayoutExecutionException.class, () -> service.requestCheckIn(customer));
 
         // Then. 자금 이동과 완료 상태가 독립 연결에 남지 않았는지 함께 확인한다.
-        assertRolledBack(error, OTHER, 10000);
+        assertFailedAfterRollback(error, OTHER, "TX2_ROLLED_BACK");
         verify(transfers).transfer(any());
     }
 
@@ -498,7 +500,7 @@ class PayoutExecutionIntegrationTest {
      * <p><strong>목적</strong> 실제 MySQL 1205 뒤에도 이전에 flush한 TX2 쓰기가 전체 롤백되는지 확인한다.</p>
      * <p><strong>검증 배경</strong> 잠금 대기 초과는 실패한 SQL 문장만 되돌릴 수 있으므로 오류 코드만으로는 부족하다.</p>
      * <p><strong>사전 조건</strong> 다른 연결이 보조 계좌 행을 잠그고 TX2가 완료 flush 뒤 그 행을 기다리게 한다.</p>
-     * <p><strong>기대 결과</strong> LOCK_TIMEOUT과 ROLLED_BACK으로 보고되며 잔액·거래내역·완료 이력이 모두 원복된다.</p>
+     * <p><strong>기대 결과</strong> LOCK_TIMEOUT과 ROLLED_BACK을 보고한다. 완료 변경이 원복된 뒤 TX3는 MYSQL_1205를 기록한다.</p>
      * <p><strong>정합성 위험</strong> 잠금이 실패한 문장만 원복되고 이미 이동한 자금이 남을 수 있다.</p>
      */
     @Test
@@ -531,7 +533,7 @@ class PayoutExecutionIntegrationTest {
                 var error = assertThrows(PayoutExecutionException.class, () -> service.requestCheckIn(customer));
 
                 // Then. 외부 경계 전체 롤백과 1205 분류를 각각 확인한다.
-                assertRolledBack(error, LOCK_TIMEOUT, 10000);
+                assertFailedAfterRollback(error, LOCK_TIMEOUT, "MYSQL_1205");
                 verify(transfers, times(1)).transfer(any());
             } finally {
                 release.countDown();
@@ -544,7 +546,7 @@ class PayoutExecutionIntegrationTest {
      * <p><strong>목적</strong> 실제 MySQL 1213을 1205와 분리하고 TX2 재호출 여부를 확인한다.</p>
      * <p><strong>검증 배경</strong> 데드락으로 철회된 금융거래는 같은 시도에서 자동 재실행할 수 없다.</p>
      * <p><strong>사전 조건</strong> 시험에서 잠금 순서를 교차시키고 상대 트랜잭션에 더 많은 변경 행을 둔다.</p>
-     * <p><strong>기대 결과</strong> TX2는 DEADLOCK과 ROLLED_BACK을 보고하고 TX1 마스터와 최초 이력만 남긴다.</p>
+     * <p><strong>기대 결과</strong> DEADLOCK과 ROLLED_BACK을 보고한다. 완료 변경이 원복된 뒤 TX3는 MYSQL_1213을 기록한다.</p>
      * <p><strong>정합성 위험</strong> 데드락이 일반 재시도 대상으로 오인되거나 완료 SQL 일부가 남을 수 있다.</p>
      */
     @Test
@@ -576,7 +578,7 @@ class PayoutExecutionIntegrationTest {
                 var error = assertThrows(PayoutExecutionException.class, () -> service.requestCheckIn(customer));
 
                 // Then. 희생된 TX2의 원장이 모두 원복됐으며 이체는 정확히 한 번 호출됐다.
-                assertRolledBack(error, DEADLOCK, 10000);
+                assertFailedAfterRollback(error, DEADLOCK, "MYSQL_1213");
                 verify(transfers, times(1)).transfer(any());
             } finally {
                 tx2Flushed.countDown();
@@ -609,6 +611,7 @@ class PayoutExecutionIntegrationTest {
         // When. 정상 지급 실행 후 응답 경로에서 예외가 발생한다.
         var error = assertThrows(PayoutExecutionException.class, () -> service.requestCheckIn(customer));
         assertThat(error.getOutcome()).isEqualTo(OUTCOME_UNKNOWN);
+        assertThat(error.getFailureRecordOutcome()).isEqualTo(NOT_ATTEMPTED);
 
         // Then. 독립 연결은 커밋을 읽지만 최초 응답은 보류이며 후속 조회는 이체를 재호출하지 않는다.
         assertCompleted(observer, error.getPayoutId(), error.getTranUuid(), credit);
@@ -653,6 +656,11 @@ class PayoutExecutionIntegrationTest {
             EventPayoutHistory entry = invocation.getArgument(0);
             entityManager.persist(entry);
             entityManager.flush();
+            if ("FAILED".equals(entry.getTranStatus())) {
+                assertProcessing(observer, entry.getPayoutId(), entry.getTranUuid());
+                assertThat(balance(observer, debit)).isEqualTo(10000);
+                assertThat(balance(observer, credit)).isEqualTo(500);
+            }
             afterFlush.accept(entry);
             return entry;
         }).when(histories).saveAndFlush(any(EventPayoutHistory.class));
@@ -678,12 +686,22 @@ class PayoutExecutionIntegrationTest {
         }
     }
 
-    private void assertRolledBack(PayoutExecutionException error, PayoutExecutionException.Reason reason,
-                                  long expectedDebit) {
+    private void assertFailedAfterRollback(PayoutExecutionException error, PayoutExecutionException.Reason reason,
+                                           String errorCode) {
         assertThat(error.getOutcome()).isEqualTo(ROLLED_BACK);
         assertThat(error.getReason()).isEqualTo(reason);
-        assertProcessing(observer, error.getPayoutId(), error.getTranUuid());
-        assertThat(balance(observer, debit)).isEqualTo(expectedDebit);
+        assertThat(error.getFailureRecordOutcome()).isEqualTo(RECORDED);
+        assertThat(masterStatus(observer, error.getPayoutId())).isEqualTo("FAILED");
+        assertThat(history(observer, error.getPayoutId(), error.getTranUuid())).containsExactly(
+                Map.of("tran_seq", 1L, "tran_status", "PROCESSING", "attempt_no", 1L,
+                        "business_date", BUSINESS_DATE.toString()),
+                Map.of("tran_seq", 2L, "tran_status", "FAILED", "attempt_no", 1L,
+                        "business_date", BUSINESS_DATE.toString()));
+        assertThat(observer.queryForObject("""
+                SELECT error_code FROM events_payouts_history WHERE payout_id = ? AND tran_status = 'FAILED'
+                """, String.class, error.getPayoutId())).isEqualTo(errorCode);
+        assertNoEntries(observer, error.getTranUuid());
+        assertThat(balance(observer, debit)).isEqualTo(10000);
         assertThat(balance(observer, credit)).isEqualTo(500);
     }
 

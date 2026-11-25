@@ -18,13 +18,16 @@ public class EventPayoutService {
 
     private final PayoutClaimService claims;
     private final PayoutExecutionService execution;
+    private final PayoutFailureService failureRecorder;
     private final Clock clock;
     private final long dailyProductId;
 
-    EventPayoutService(PayoutClaimService claims, PayoutExecutionService execution, Clock clock,
+    EventPayoutService(PayoutClaimService claims, PayoutExecutionService execution,
+                       PayoutFailureService failureRecorder, Clock clock,
                        @Value("${event-payout.daily-product-id}") long dailyProductId) {
         this.claims = claims;
         this.execution = execution;
+        this.failureRecorder = failureRecorder;
         this.clock = clock;
         this.dailyProductId = dailyProductId;
     }
@@ -48,7 +51,27 @@ public class EventPayoutService {
         try {
             return execution.execute(claim, observation);
         } catch (RuntimeException failure) {
-            throw PayoutExecutionException.from(claim, observation, failure);
+            var executionFailure = PayoutExecutionException.from(claim, observation, failure);
+            if (executionFailure.getOutcome() == PayoutExecutionException.Outcome.ROLLED_BACK) {
+                recordFailure(executionFailure);
+            }
+            throw executionFailure;
+        }
+    }
+
+    private void recordFailure(PayoutExecutionException executionFailure) {
+        var observation = new PayoutFailureService.CompletionObservation();
+        try {
+            var outcome = failureRecorder.hasPaymentEvidence(executionFailure.getTranUuid())
+                    ? PayoutExecutionException.FailureRecordOutcome.REJECTED
+                    : failureRecorder.recordFailure(executionFailure, observation);
+            executionFailure.reportFailureRecordOutcome(outcome);
+        } catch (RuntimeException recordingFailure) {
+            var outcome = observation.outcomeUnknown()
+                    ? PayoutExecutionException.FailureRecordOutcome.OUTCOME_UNKNOWN
+                    : PayoutExecutionException.FailureRecordOutcome.UNAVAILABLE;
+            executionFailure.reportFailureRecordOutcome(outcome);
+            executionFailure.addSuppressed(recordingFailure);
         }
     }
 

@@ -125,6 +125,15 @@ public class EventPayout {
         this.payoutStatus = "COMPLETED";
     }
 
+    public void fail(UUID expectedUuid, LocalDateTime failedAt) {
+        requireProcessingAttempt(expectedUuid);
+        if (completedDatetime != null) {
+            throw new IllegalStateException("완료일시가 있는 지급은 실패로 확정할 수 없습니다.");
+        }
+        this.updatedDatetime = Objects.requireNonNull(failedAt, "실패확정일시 필수");
+        this.payoutStatus = "FAILED";
+    }
+
     public Long getPayoutId() { return payoutId; }
     public Long getEventId() { return eventId; }
     public Long getEventProductId() { return eventProductId; }
