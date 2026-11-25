@@ -1,7 +1,6 @@
 package com.portfolio.payout.event.service;
 
 import com.portfolio.payout.deposit.repository.AccountEntryRepository;
-import com.portfolio.payout.event.domain.EventPayout;
 import com.portfolio.payout.event.domain.EventPayoutHistory;
 import com.portfolio.payout.event.repository.EventPayoutHistoryRepository;
 import com.portfolio.payout.event.repository.EventPayoutRepository;
@@ -25,8 +24,6 @@ import static com.portfolio.payout.event.service.PayoutExecutionException.Outcom
 
 @Service
 class PayoutFailureService {
-
-    private static final int INITIAL_ATTEMPT_NO = 1;
 
     private final EventPayoutRepository payouts;
     private final EventPayoutHistoryRepository history;
@@ -61,8 +58,7 @@ class PayoutFailureService {
         }
 
         var attemptHistory = history.findByTranUuidOrderByTranSeqAsc(uuid);
-        if (attemptHistory.isEmpty() || attemptHistory.getFirst().getTranSeq() != 1
-                || attemptHistory.stream().anyMatch(entry -> !matchesProcessingHistory(payout, entry))
+        if (!PayoutAttemptHistory.isProcessing(payout, attemptHistory, executionFailure.getAttemptNo())
                 || entries.existsByTranUuid(uuid)) {
             return REJECTED;
         }
@@ -73,21 +69,10 @@ class PayoutFailureService {
         var details = failureDetails(executionFailure.getReason());
         observation.writesStarted = true;
         payout.fail(uuid, failedAt);
-        history.saveAndFlush(EventPayoutHistory.fromPayout(payout, latest.getAttemptNo(), nextSequence,
+        history.saveAndFlush(EventPayoutHistory.fromPayout(payout, executionFailure.getAttemptNo(), nextSequence,
                 "FAILED", details.code(), details.message(), "SYSTEM", "PAYOUT_FAILURE", failedAt));
         observation.writesReadyForCommit = true;
         return RECORDED;
-    }
-
-    private boolean matchesProcessingHistory(EventPayout payout, EventPayoutHistory entry) {
-        return payout.getTranUuid().equals(entry.getTranUuid())
-                && payout.getPayoutId().equals(entry.getPayoutId())
-                && entry.getAttemptNo() == INITIAL_ATTEMPT_NO
-                && "PROCESSING".equals(entry.getTranStatus())
-                && payout.getCustomerNo().equals(entry.getCustomerNo())
-                && payout.getEventProductId().equals(entry.getEventProductId())
-                && payout.getPayoutPeriodKey().equals(entry.getPayoutPeriodKey())
-                && payout.getTranDate().equals(entry.getTranDate());
     }
 
     private FailureDetails failureDetails(PayoutExecutionException.Reason reason) {

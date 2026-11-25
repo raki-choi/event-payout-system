@@ -4,6 +4,7 @@ import com.portfolio.payout.event.domain.EventPayoutHistory;
 import org.springframework.data.jpa.repository.JpaRepository;
 
 import java.time.LocalDate;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -20,6 +21,7 @@ public interface EventPayoutHistoryRepository
     Optional<EventPayoutHistory> findByTranUuidAndTranSeq(UUID tranUuid, Integer tranSeq);
     Optional<EventPayoutHistory> findTopByTranUuidOrderByTranSeqDesc(UUID tranUuid);
     boolean existsByTranUuidAndAttemptNoNot(UUID tranUuid, Integer attemptNo);
+    boolean existsByTranUuidInAndPayoutIdNot(Collection<UUID> uuids, Long payoutId);
 
     // 마스터 ID를 통한 전체 이력 조회
     List<EventPayoutHistory> findByPayoutIdOrderByPayoutHistoryIdAsc(Long payoutId);

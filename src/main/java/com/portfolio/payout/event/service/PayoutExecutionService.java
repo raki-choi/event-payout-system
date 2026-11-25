@@ -20,8 +20,6 @@ import java.time.temporal.ChronoUnit;
 @Service
 class PayoutExecutionService {
 
-    private static final int INITIAL_ATTEMPT_NO = 1;
-
     private final EventPayoutRepository payouts;
     private final EventPayoutHistoryRepository history;
     private final DepositTransferService transfers;
@@ -39,34 +37,28 @@ class PayoutExecutionService {
     public PayoutClaimResult execute(PayoutClaimResult claim, CompletionObservation observation) {
         TransactionSynchronizationManager.registerSynchronization(observation);
         if (claim.outcome() != PayoutClaimResult.Outcome.CLAIMED) {
-            throw new IllegalArgumentException("확정된 신규 선점만 지급할 수 있습니다.");
+            throw new IllegalArgumentException("확정된 지급 선점만 실행할 수 있습니다.");
         }
 
         var payout = payouts.findByIdForUpdate(claim.payoutId())
                 .orElseThrow(() -> new IllegalStateException("지급 마스터가 존재하지 않습니다."));
         payout.requireProcessingAttempt(claim.tranUuid());
-        var latest = history.findTopByTranUuidOrderByTranSeqDesc(payout.getTranUuid())
-                .filter(entry -> entry.getPayoutId().equals(payout.getPayoutId())
-                        && "PROCESSING".equals(entry.getTranStatus())
-                        && entry.getCustomerNo().equals(payout.getCustomerNo())
-                        && entry.getEventProductId().equals(payout.getEventProductId())
-                        && entry.getPayoutPeriodKey().equals(payout.getPayoutPeriodKey())
-                        && entry.getTranDate().equals(payout.getTranDate()))
-                .orElseThrow(() -> new IllegalStateException("현재 지급 시도의 처리 이력이 일치하지 않습니다."));
-        if (history.existsByTranUuidAndAttemptNoNot(payout.getTranUuid(), INITIAL_ATTEMPT_NO)) {
-            throw new IllegalStateException("최초 지급 UUID에 다른 시도번호의 이력이 존재합니다.");
+        var attemptHistory = history.findByTranUuidOrderByTranSeqAsc(claim.tranUuid());
+        if (payout.getCompletedDatetime() != null || !PayoutAttemptHistory.isProcessing(payout, attemptHistory, claim.attemptNo())) {
+            throw new IllegalStateException("현재 지급 시도의 처리 이력이 일치하지 않습니다.");
         }
-        int nextSequence = Math.addExact(latest.getTranSeq(), 1);
+        int nextSequence = Math.addExact(attemptHistory.getLast().getTranSeq(), 1);
 
         transfers.transfer(new TransferCommand(payout.getDebitAccountNo(), payout.getCreditAccountNo(),
                 payout.getPayoutAmount(), payout.getTranUuid(), payout.getTranDate()));
         LocalDateTime completedAt = LocalDateTime.ofInstant(
                 clock.instant().truncatedTo(ChronoUnit.MICROS), ZoneOffset.UTC);
         payout.complete(claim.tranUuid(), completedAt);
-        history.saveAndFlush(EventPayoutHistory.fromPayout(payout, latest.getAttemptNo(), nextSequence,
+        history.saveAndFlush(EventPayoutHistory.fromPayout(payout, claim.attemptNo(), nextSequence,
                 "COMPLETED", null, null, "SYSTEM", "PAYOUT_EXECUTION", completedAt));
 
-        PayoutClaimResult completed = PayoutClaimResult.from(PayoutClaimResult.Outcome.COMPLETED, payout);
+        PayoutClaimResult completed = PayoutClaimResult.from(PayoutClaimResult.Outcome.COMPLETED, payout,
+                claim.attemptNo());
         observation.bodyCompleted = true;
         return completed;
     }

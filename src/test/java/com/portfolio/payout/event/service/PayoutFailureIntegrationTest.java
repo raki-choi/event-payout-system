@@ -2,6 +2,7 @@ package com.portfolio.payout.event.service;
 
 import com.portfolio.payout.deposit.repository.AccountEntryRepository;
 import com.portfolio.payout.deposit.service.DepositTransferService;
+import com.portfolio.payout.event.domain.EventPayout;
 import com.portfolio.payout.event.domain.EventPayoutHistory;
 import com.portfolio.payout.event.repository.EventPayoutHistoryRepository;
 import jakarta.persistence.EntityManager;
@@ -9,8 +10,10 @@ import jakarta.persistence.PersistenceContext;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -34,6 +37,9 @@ import java.sql.Statement;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -76,6 +82,7 @@ class PayoutFailureIntegrationTest {
 
     @Autowired EventPayoutService service;
     @Autowired PayoutClaimService claims;
+    @Autowired PayoutRetryClaimService retryClaims;
     @Autowired PayoutExecutionService execution;
     @Autowired JdbcTemplate jdbc;
     @Autowired PlatformTransactionManager transactions;
@@ -580,6 +587,685 @@ class PayoutFailureIntegrationTest {
         }
     }
 
+    /** 최초 지급과 동일한 MySQL 원장을 이용해 명시적인 고객 재거래를 검증한다. */
+    @Nested
+    class ExplicitRetries {
+
+        /**
+         * <p><strong>목적</strong> 이전 실패 시도의 순번이 1, 4, 5여도 고객 재거래가 성공하는지 검증한다.</p>
+         * <p><strong>검증 배경</strong> TRAN_SEQ는 UUID별 이력 순서를 나타내며 중간 누락은 허용한다.</p>
+         * <p><strong>사전 조건</strong> 최초 TX1 뒤 PROCESSING 순번 4를 준비하고 TX3가 같은 UUID에 실패 순번 5를 기록한다.</p>
+         * <p><strong>기대 결과</strong> 고객 요청은 새 UUID와 시도번호 2로 선점하고 기존 금액·계좌·업무일로 한 번 지급한다.</p>
+         * <p><strong>정합성 위험</strong> 순번 누락으로 유효한 재거래가 차단되거나 기존 이력 및 지급 조건이 바뀔 수 있다.</p>
+         */
+        @Test
+        void acceptsGapsInFailedAttemptHistory() {
+            // Given. TX3가 기존 순번을 보존하고 최신 번호 4에 이어 5를 커밋한다.
+            var original = claimOnly();
+            long payoutId = original.payoutId();
+            appendHistory(payoutId, 4, 1, "PROCESSING", original.tranDate().toString());
+            assertThat(record(rollbackEvidence(original))).isEqualTo(RECORDED);
+            var originalHistory = history(observer, payoutId);
+            assertThat(originalHistory).extracting(row -> row.get("tran_seq")).containsExactly(1L, 4L, 5L);
+            assertThat(originalHistory).extracting(row -> row.get("tran_status"))
+                    .containsExactly("PROCESSING", "PROCESSING", "FAILED");
+            assertThat(master(observer, payoutId)).containsEntry("payout_status", "FAILED");
+            assertNoTransfer(observer);
+
+            // When. KST 자정 이후 고객이 같은 지급 ID와 이전 실패 UUID로 명시적으로 재거래한다.
+            when(payoutClock.instant()).thenReturn(FAILURE_TIME);
+            var retry = service.requestRetry(customer, payoutId, original.tranUuid());
+
+            // Then. 새 UUID의 최초 이력은 1에서 시작하고 이전 3행과 원래 지급 조건은 그대로다.
+            assertThat(retry.outcome()).isEqualTo(COMPLETED);
+            assertThat(retry.payoutId()).isEqualTo(payoutId);
+            assertThat(retry.tranUuid()).isNotEqualTo(original.tranUuid());
+            assertThat(retry.attemptNo()).isEqualTo(2);
+            assertThat(retry.payoutAmount()).isEqualTo(original.payoutAmount());
+            assertThat(retry.tranDate()).isEqualTo(original.tranDate());
+            assertThat(history(observer, payoutId)).hasSize(5)
+                    .startsWith(originalHistory.get(0), originalHistory.get(1), originalHistory.get(2));
+            assertThat(master(observer, payoutId)).containsEntry("payout_period_key", original.tranDate().toString())
+                    .containsEntry("debit_account_no", debit).containsEntry("credit_account_no", credit);
+            assertAttempt(payoutId, retry.tranUuid(), 2, "PROCESSING", "COMPLETED");
+            assertThat(entryTypes(observer, original.tranUuid())).isEmpty();
+            assertPaid(retry);
+            verify(transfers).transfer(any());
+        }
+
+        /**
+         * <p><strong>목적</strong> 순번이 비어 있어도 최초 이력, 종료 상태, 시도 식별자, 미지급 검증을 유지하는지 확인한다.</p>
+         * <p><strong>검증 배경</strong> 순번 누락을 허용하더라도 지급 자격의 다른 증거는 필요하다.</p>
+         * <p><strong>사전 조건</strong> FAILED 마스터에 각 결함이 있는 비연속 이력 또는 계좌원장 한 건을 구성한다.</p>
+         * <p><strong>기대 결과</strong> 재거래가 거부되고 독립 연결에서 마스터·이력·계좌원장이 그대로 조회된다.</p>
+         * <p><strong>정합성 위험</strong> 선점 근거가 없거나 이미 자금 이동이 발생한 지급이 재실행될 수 있다.</p>
+         */
+        @ParameterizedTest
+        @ValueSource(strings = {"MISSING_INITIAL", "COMPLETED", "REVIEW_REQUIRED", "UUID", "ATTEMPT", "DEBIT", "CREDIT"})
+        void rejectsGappedHistoryWithInvalidRetryEvidence(String defect) {
+            // Given. 테스트용 마스터와 상태 이력을 삽입해 결함을 한 가지씩 만든다.
+            var original = failedMasterWithoutHistory();
+            long payoutId = original.payoutId();
+            String period = original.tranDate().toString();
+            if (!"MISSING_INITIAL".equals(defect)) {
+                appendHistory(payoutId, 1, 1, "PROCESSING", period);
+            }
+            switch (defect) {
+                case "COMPLETED", "REVIEW_REQUIRED" -> appendHistory(payoutId, 3, 1, defect, period);
+                case "UUID" -> appendHistory(payoutId, 4, 1, "PROCESSING", period, UUID.randomUUID());
+                case "ATTEMPT" -> appendHistory(payoutId, 4, 2, "PROCESSING", period);
+                default -> appendHistory(payoutId, 4, 1, "PROCESSING", period);
+            }
+            appendHistory(payoutId, 5, 1, "FAILED", period);
+            if ("DEBIT".equals(defect)) {
+                insertEntry(original, debit, funder, "DEBIT", -100);
+            } else if ("CREDIT".equals(defect)) {
+                insertEntry(original, credit, customer, "CREDIT", 100);
+            }
+            var originalMaster = master(observer, payoutId);
+            var originalHistory = history(observer, payoutId);
+            var originalEntries = entryTypes(observer, original.tranUuid());
+
+            // When. 기존 실패 UUID로 재거래를 요청한다.
+            var error = assertThrows(IllegalStateException.class,
+                    () -> service.requestRetry(customer, payoutId, original.tranUuid()));
+
+            // Then. 원래 거부 사유가 유지되고 재선점이나 이체는 일어나지 않는다.
+            assertThat(error).hasMessage(originalEntries.isEmpty()
+                    ? "재거래에 필요한 기존 지급 이력이 일치하지 않습니다." : "기존 지급 시도에 계좌 원장이 존재합니다.");
+            assertThat(master(observer, payoutId)).isEqualTo(originalMaster);
+            assertThat(history(observer, payoutId)).isEqualTo(originalHistory);
+            assertThat(entryTypes(observer, original.tranUuid())).isEqualTo(originalEntries);
+            assertThat(observer.queryForObject("SELECT COUNT(*) FROM account_entries WHERE account_no IN (?, ?)",
+                    Integer.class, debit, credit)).isEqualTo(originalEntries.size());
+            assertThat(balance(observer, debit)).isEqualTo(10000);
+            assertThat(balance(observer, credit)).isEqualTo(500);
+            verify(transfers, never()).transfer(any());
+        }
+
+        private PayoutClaimResult failedMasterWithoutHistory() {
+            var uuid = UUID.randomUUID();
+            var businessDate = LocalDate.of(2026, 11, 24);
+            var startedAt = LocalDateTime.ofInstant(RECEPTION, ZoneOffset.UTC);
+            return new TransactionTemplate(transactions).execute(status -> {
+                var payout = new EventPayout(eventId, PRODUCT_ID, customer, businessDate.toString(), debit, credit, uuid,
+                        businessDate, 100, startedAt);
+                payout.fail(uuid, startedAt);
+                entityManager.persist(payout);
+                return PayoutClaimResult.from(EXISTING, payout, 1);
+            });
+        }
+
+        /**
+         * <p><strong>목적</strong> 이전 업무일의 FAILED 지급을 명시적으로 재선점하고 저장된 조건으로 한 번 지급한다.</p>
+         * <p><strong>검증 배경</strong> 날짜가 바뀌거나 더 앞선 계좌가 생겨도 최초 지급 조건은 계약으로 남는다.</p>
+         * <p><strong>사전 조건</strong> 실제 TX1·TX2 롤백·TX3 커밋 뒤 새 활성 계좌를 추가하고 KST 자정을 지난다.</p>
+         * <p><strong>기대 결과</strong> 고객 명시 요청만 attempt 2를 선점하며 새 UUID 원장 두 행과 완료 이력을 남긴다.</p>
+         * <p><strong>정합성 위험</strong> 재추첨, 계좌 재선정 또는 오늘 업무키 INSERT는 기존 지급의 정체성을 바꾼다.</p>
+         */
+        @Test
+        void completesExplicitRetryWithFrozenPayoutAndEarlierBusinessDate() {
+            // Given. 정상 오케스트레이터에서 최초 지급의 DB 롤백과 FAILED 커밋을 발생시킨다.
+            var originalCause = forceTx2Rollback();
+            var failure = assertThrows(PayoutExecutionException.class, () -> service.requestCheckIn(customer));
+            assertThat(failure.getCause()).isSameAs(originalCause);
+            assertThat(failure.getFailureRecordOutcome()).isEqualTo(RECORDED);
+            long payoutId = failure.getPayoutId();
+            assertFailed(observer, payoutId, failure.getTranUuid(), FAILURE_UTC);
+            var originalHistory = history(observer, payoutId);
+            addAccount("A-" + credit, customer);
+            when(payoutClock.instant()).thenReturn(RECEPTION);
+            assertThat(service.requestCheckIn(customer).outcome()).isEqualTo(EXISTING);
+            assertNoTransfer(observer);
+            onHistoryFlushed(entry -> {
+                if (entry.getAttemptNo() == 2 && "PROCESSING".equals(entry.getTranStatus())) {
+                    assertThat(jdbc.queryForObject("SELECT @@session.transaction_isolation", String.class))
+                            .isEqualTo("READ-COMMITTED");
+                    assertThat(master(jdbc, payoutId)).containsEntry("payout_status", "PROCESSING");
+                    assertThat(master(observer, payoutId)).containsEntry("payout_status", "FAILED");
+                    assertThat(history(observer, payoutId)).isEqualTo(originalHistory);
+                }
+            });
+
+            // When. KST 다음 업무일에 지급 ID와 이전 UUID를 명시해 재선점한다.
+            when(payoutClock.instant()).thenReturn(FAILURE_TIME);
+            var result = service.requestRetry(customer, payoutId, failure.getTranUuid());
+
+            // Then. 같은 지급 ID의 후속 시도만 이체되고 이전 업무일과 경제적 입력을 유지한다.
+            assertThat(result.outcome()).isEqualTo(COMPLETED);
+            assertThat(result.payoutId()).isEqualTo(payoutId);
+            assertThat(result.attemptNo()).isEqualTo(2);
+            assertThat(result.tranUuid()).isNotEqualTo(failure.getTranUuid());
+            assertThat(result.payoutAmount()).isEqualTo(100L);
+            assertThat(master(observer, payoutId)).containsEntry("payout_period_key", "2026-11-24")
+                    .containsEntry("business_date", "2026-11-24").containsEntry("debit_account_no", debit)
+                    .containsEntry("credit_account_no", credit).containsEntry("created_at", "2026-11-24 14:55:00.000000")
+                    .containsEntry("started_at", FAILURE_UTC).containsEntry("updated_at", FAILURE_UTC);
+            assertThat(history(observer, payoutId)).hasSize(4).startsWith(originalHistory.getFirst(), originalHistory.getLast());
+            assertAttempt(payoutId, result.tranUuid(), 2, "PROCESSING", "COMPLETED");
+            assertThat(entryTypes(observer, failure.getTranUuid())).isEmpty();
+            assertPaid(result);
+            assertThat(balance(observer, "A-" + credit)).isZero();
+            assertThat(observer.queryForObject("SELECT COUNT(*) FROM events_payouts WHERE customer_no = ?",
+                    Integer.class, customer)).isEqualTo(1);
+            assertThrows(IllegalStateException.class, () -> service.requestRetry(customer, payoutId, result.tranUuid()));
+            verify(transfers, times(2)).transfer(any());
+            verify(payoutRandom, times(1)).nextLong(500L);
+        }
+
+        /**
+         * <p><strong>목적</strong> 상태·요청자·UUID·이력·자격·지급 흔적 중 하나라도 부적격하면 재선점하지 않는다.</p>
+         * <p><strong>검증 배경</strong> 각각의 결함은 고객 요청 또는 이전 지급이 검증되지 않았다는 독립 증거다.</p>
+         * <p><strong>사전 조건</strong> FAILED 지급에서 한 조건씩 바꾼 DB 테스트 fixture를 사용한다.</p>
+         * <p><strong>기대 결과</strong> 기존 마스터, HISTORY, 계좌원장과 잔액이 그대로다.</p>
+         * <p><strong>정합성 위험</strong> 완료·부분 이체·타인 지급을 재선점하면 중복 지급 또는 권한 위반이 발생한다.</p>
+         */
+        @ParameterizedTest
+        @ValueSource(strings = {"COMPLETED", "PROCESSING", "REVIEW_REQUIRED", "CUSTOMER", "UUID", "HISTORY_STATUS",
+                "HISTORY_ATTEMPT", "DEBIT", "CREDIT", "INACTIVE_CUSTOMER", "INACTIVE_PRODUCT", "PAUSED_EVENT",
+                "CREDIT_ACCOUNT", "EVENT_ACCOUNT"})
+        void rejectsIneligibleRetryWithoutChangingAnyLedger(String defect) {
+            // Given. 출력 전 원장 스냅샷을 비교할 수 있도록 결함을 한 가지씩 주입한다.
+            var claim = failedClaim();
+            long payoutId = claim.payoutId();
+            String requester = customer;
+            UUID failedUuid = claim.tranUuid();
+            switch (defect) {
+                case "COMPLETED", "PROCESSING", "REVIEW_REQUIRED" -> jdbc.update(
+                        "UPDATE events_payouts SET payout_status = ? WHERE payout_id = ?", defect, payoutId);
+                case "CUSTOMER" -> requester = funder;
+                case "UUID" -> failedUuid = UUID.randomUUID();
+                case "HISTORY_STATUS" -> jdbc.update("""
+                        UPDATE events_payouts_history SET tran_status = 'PROCESSING' WHERE payout_id = ? AND tran_seq = 2
+                        """, payoutId);
+                case "HISTORY_ATTEMPT" -> jdbc.update("""
+                        UPDATE events_payouts_history SET attempt_no = 2 WHERE payout_id = ? AND tran_seq = 2
+                        """, payoutId);
+                case "DEBIT" -> insertEntry(claim, debit, funder, "DEBIT", -100);
+                case "CREDIT" -> insertEntry(claim, credit, customer, "CREDIT", 100);
+                case "INACTIVE_CUSTOMER" -> jdbc.update(
+                        "UPDATE customers SET status = 'SUSPENDED' WHERE customer_no = ?", customer);
+                case "INACTIVE_PRODUCT" -> jdbc.update(
+                        "UPDATE event_products SET product_status = 'INACTIVE' WHERE event_product_id = ?", PRODUCT_ID);
+                case "PAUSED_EVENT" -> jdbc.update(
+                        "UPDATE event_main SET event_status = 'PAUSED' WHERE event_id = ?", eventId);
+                case "CREDIT_ACCOUNT" -> jdbc.update(
+                        "UPDATE accounts SET status = 'INACTIVE' WHERE account_no = ?", credit);
+                case "EVENT_ACCOUNT" -> jdbc.update(
+                        "UPDATE event_main SET event_account = ? WHERE event_id = ?", credit, eventId);
+                default -> throw new AssertionError(defect);
+            }
+            var before = master(observer, payoutId);
+            var beforeHistory = history(observer, payoutId);
+            var beforeEntries = entryTypes(observer, claim.tranUuid());
+            String requestedBy = requester;
+            UUID expectedUuid = failedUuid;
+
+            // When. 잘못된 요청 또는 잘못된 이전 지급을 명시적 재거래 진입점에 전달한다.
+            var expectedError = switch (defect) {
+                case "CUSTOMER", "INACTIVE_CUSTOMER", "INACTIVE_PRODUCT", "PAUSED_EVENT", "CREDIT_ACCOUNT", "EVENT_ACCOUNT"
+                        -> IllegalArgumentException.class;
+                default -> IllegalStateException.class;
+            };
+            assertThrows(expectedError, () -> service.requestRetry(requestedBy, payoutId, expectedUuid));
+
+            // Then. 신규 UUID 없이 모든 사전 원장을 보존하고 TX2를 부르지 않는다.
+            assertThat(master(observer, payoutId)).isEqualTo(before);
+            assertThat(history(observer, payoutId)).isEqualTo(beforeHistory);
+            assertThat(entryTypes(observer, claim.tranUuid())).isEqualTo(beforeEntries);
+            assertThat(balance(observer, debit)).isEqualTo(10000);
+            assertThat(balance(observer, credit)).isEqualTo(500);
+            verify(transfers, never()).transfer(any());
+        }
+
+        /**
+         * <p><strong>목적</strong> 재거래 접수의 KST 마감 및 자정 경계를 확인한다.</p>
+         * <p><strong>검증 배경</strong> 접수 시각은 새 거래의 허용 여부에만 영향을 준다.</p>
+         * <p><strong>사전 조건</strong> 하나의 FAILED 지급에 마감 직전·정각 및 자정을 서버 시각으로 제공한다.</p>
+         * <p><strong>기대 결과</strong> 허용 구간만 지급하며 자정 이후에도 기존 KST 거래일을 유지한다.</p>
+         * <p><strong>정합성 위험</strong> UTC를 접수 업무일로 사용하면 마감 또는 거래일 원장이 바뀔 수 있다.</p>
+         */
+        @ParameterizedTest
+        @CsvSource({"14:55:59.999999Z,true", "14:56:00Z,false", "14:59:59.999999Z,false", "15:00:00Z,true"})
+        void enforcesKstRetryWindowWithoutMovingBusinessDate(String time, boolean allowed) {
+            // Given. 동일 FAILED 지급을 확보하고 서버 접수 시각을 변경한다.
+            var claim = failedClaim();
+            when(payoutClock.instant()).thenReturn(Instant.parse("2026-11-24T" + time));
+
+            // When. 실제 KST 경계값으로 재거래를 접수한다.
+            if (allowed) {
+                var retry = service.requestRetry(customer, claim.payoutId(), claim.tranUuid());
+                assertThat(retry.tranDate()).isEqualTo(claim.tranDate());
+                assertPaid(retry);
+            } else {
+                assertThrows(IllegalArgumentException.class,
+                        () -> service.requestRetry(customer, claim.payoutId(), claim.tranUuid()));
+                assertAttempt(claim.payoutId(), claim.tranUuid(), 1, "PROCESSING", "FAILED");
+                assertNoTransfer(observer);
+            }
+
+            // Then. 접수가 허용된 호출만 금융 이체에 도달한다.
+            verify(transfers, times(allowed ? 1 : 0)).transfer(any());
+        }
+
+        /**
+         * <p><strong>목적</strong> 재선점의 SQL 실행 이후 본문 오류가 나면 FAILED 마스터와 이전 이력을 보존한다.</p>
+         * <p><strong>검증 배경</strong> SQL flush를 COMMIT으로 오인하면 유효한 선점 없이 재거래 TX2를 시작할 수 있다.</p>
+         * <p><strong>사전 조건</strong> 재선점 PROCESSING 마스터와 이력을 실제 flush한 후 테스트 예외를 던진다.</p>
+         * <p><strong>기대 결과</strong> SQL은 전체 롤백되고 원래 오류가 전파되며 TX2 호출은 0회다.</p>
+         * <p><strong>정합성 위험</strong> 새 UUID만 남거나 최초 재거래 이력이 홀로 커밋될 수 있다.</p>
+         */
+        @Test
+        void rollsBackRetryClaimWhenSqlWasFlushedButBodyFails() {
+            // Given. 실제 FAILED 원장에 재선점 직후 장애를 주입한다.
+            var claim = failedClaim();
+            var before = master(observer, claim.payoutId());
+            var cause = new DataAccessResourceFailureException("retry claim body failure");
+            onHistoryFlushed(entry -> {
+                assertThat(master(jdbc, claim.payoutId())).containsEntry("payout_status", "PROCESSING");
+                assertThat(history(jdbc, claim.payoutId())).hasSize(3);
+                throw cause;
+            });
+
+            // When. 재거래 선점 호출을 실패시킨다.
+            var error = assertThrows(RuntimeException.class,
+                    () -> service.requestRetry(customer, claim.payoutId(), claim.tranUuid()));
+
+            // Then. 독립 DB에는 FAILED와 이전 이력 두 행만 보인다.
+            assertThat(error).isSameAs(cause);
+            assertThat(master(observer, claim.payoutId())).isEqualTo(before);
+            assertThat(history(observer, claim.payoutId())).hasSize(2);
+            assertNoTransfer(observer);
+            verify(transfers, never()).transfer(any());
+        }
+
+        /**
+         * <p><strong>목적</strong> 재선점 커밋 단계의 장애를 조회 전용으로 처리한다.</p>
+         * <p><strong>검증 배경</strong> 같은 오류라도 서버 커밋 전후에 기존 UUID 또는 새 UUID가 남을 수 있다.</p>
+         * <p><strong>사전 조건</strong> 독립 MySQL 커밋 전후 Spring 콜백에서 각각 예외를 유도한다.</p>
+         * <p><strong>기대 결과</strong> 기존 커밋 확인이면 EXISTING, 증거가 없으면 OUTCOME_PENDING이며 TX2는 0회다.</p>
+         * <p><strong>정합성 위험</strong> 선점 확인을 새 금융 실행 허가로 취급하면 지급이 중복된다.</p>
+         */
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void retryClaimCommitUncertaintyNeverEntersTx2(boolean committed) {
+            // Given. 재선점 PROCESSING flush 뒤 커밋 경로를 가로챈다.
+            var claim = failedClaim();
+            onHistoryFlushed(entry -> failCommitCallback(committed));
+
+            // When. 서버 커밋 전 또는 뒤의 응답 오류가 발생한다.
+            var retry = service.requestRetry(customer, claim.payoutId(), claim.tranUuid());
+
+            // Then. 어느 경우든 서비스 내부 재실행 없이 독립 연결에서 실제 상태를 확인한다.
+            assertThat(retry.outcome()).isEqualTo(committed ? EXISTING : PayoutClaimResult.Outcome.OUTCOME_PENDING);
+            assertThat(retry.attemptNo()).isEqualTo(2);
+            if (committed) {
+                assertAttempt(claim.payoutId(), retry.tranUuid(), 2, "PROCESSING");
+                assertThrows(IllegalStateException.class,
+                        () -> service.requestRetry(customer, claim.payoutId(), claim.tranUuid()));
+            } else {
+                assertThat(master(observer, claim.payoutId())).containsEntry("uuid", claim.tranUuid().toString())
+                        .containsEntry("payout_status", "FAILED");
+                assertThat(history(observer, claim.payoutId())).hasSize(2);
+            }
+            assertNoTransfer(observer);
+            verify(transfers, never()).transfer(any());
+        }
+
+        /**
+         * <p><strong>목적</strong> 재거래 TX2의 전체 롤백이 확인되면 해당 시도만 FAILED가 되는지 확인한다.</p>
+         * <p><strong>검증 배경</strong> 이전 UUID 오류가 새 시도의 실패 이력을 대신하거나 같은 시도가 자동 재실행되면 안 된다.</p>
+         * <p><strong>사전 조건</strong> 첫 FAILED 지급을 재선점하고 재거래 TX2 완료 SQL까지 flush한 뒤 오류를 주입한다.</p>
+         * <p><strong>기대 결과</strong> attempt 2의 FAILED를 별도 커밋하며, 명시적인 다음 요청이 attempt 3을 선점한다.</p>
+         * <p><strong>정합성 위험</strong> 시도번호 중복, 삭제된 과거 이력 또는 부분 잔액 변경이 생길 수 있다.</p>
+         */
+        @Test
+        void retryTx2RollbackRecordsItsFailureAndNextExplicitRequestUsesAttemptThree() {
+            // Given. 완료 직전 예외로 재거래 TX2의 모든 변경을 되돌린다.
+            var claim = failedClaim();
+            onHistoryFlushed(entry -> {
+                if (entry.getAttemptNo() == 2 && "COMPLETED".equals(entry.getTranStatus())) {
+                    throw new IllegalStateException("retry TX2 failure");
+                }
+            });
+
+            // When. 같은 업무 마스터의 두 번째 시도를 실행한다.
+            var error = assertThrows(PayoutExecutionException.class,
+                    () -> service.requestRetry(customer, claim.payoutId(), claim.tranUuid()));
+            assertThat(error.getOutcome()).isEqualTo(ROLLED_BACK);
+            assertThat(error.getAttemptNo()).isEqualTo(2);
+            assertThat(error.getFailureRecordOutcome()).isEqualTo(RECORDED);
+            assertAttempt(claim.payoutId(), claim.tranUuid(), 1, "PROCESSING", "FAILED");
+            assertAttempt(claim.payoutId(), error.getTranUuid(), 2, "PROCESSING", "FAILED");
+            assertNoTransfer(observer);
+            verify(transfers).transfer(any());
+
+            // Then. 새 고객 요청만 attempt 3을 시작하고 두 실패 시도는 금융 원장을 남기지 않는다.
+            var third = service.requestRetry(customer, claim.payoutId(), error.getTranUuid());
+            assertThat(third.attemptNo()).isEqualTo(3);
+            assertAttempt(claim.payoutId(), third.tranUuid(), 3, "PROCESSING", "COMPLETED");
+            assertThat(entryTypes(observer, claim.tranUuid())).isEmpty();
+            assertThat(entryTypes(observer, error.getTranUuid())).isEmpty();
+            assertPaid(third);
+            verify(transfers, times(2)).transfer(any());
+        }
+
+        /**
+         * <p><strong>목적</strong> 현재 UUID가 같아도 요청의 시도번호 또는 HISTORY 시도번호가 섞이면 TX2·TX3를 거부한다.</p>
+         * <p><strong>검증 배경</strong> UUID와 시도번호가 모두 선점 결과를 식별해야 오래된 오류가 현재 건을 변경하지 못한다.</p>
+         * <p><strong>사전 조건</strong> 실제 attempt 2를 커밋한 후 전달 시도번호 또는 같은 UUID의 추가 행을 훼손한다.</p>
+         * <p><strong>기대 결과</strong> 두 종료 경로에서 새 이력이나 계좌원장 없이 기존 PROCESSING을 보존한다.</p>
+         * <p><strong>정합성 위험</strong> 시도번호 오류가 상태 전이를 허용하면 이체와 이력의 감사 관계가 깨진다.</p>
+         */
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void tx2AndTx3RejectMismatchedRetryAttemptNo(boolean mixedHistory) {
+            // Given. 새 UUID에 실제 재거래 시작을 기록하고 이력 또는 전달 계약을 바꾼다.
+            var old = failedClaim();
+            var retry = retryClaims.claim(customer, old.payoutId(), old.tranUuid(), FAILURE_TIME, new PayoutClaimWrite());
+            if (mixedHistory) {
+                appendHistory(retry.payoutId(), 2, 1, "PROCESSING", "2026-11-24");
+            }
+            var claim = mixedHistory ? retry : new PayoutClaimResult(retry.outcome(), retry.payoutId(), retry.tranUuid(),
+                    retry.payoutStatus(), retry.tranDate(), retry.payoutAmount(), 3);
+            var before = master(observer, claim.payoutId());
+            var beforeHistory = history(observer, claim.payoutId());
+
+            // When. 오염된 시도를 완료 경로와 실패 경로에 전달한다.
+            assertThrows(IllegalStateException.class, () -> execute(claim));
+            assertThat(record(rollbackEvidence(claim))).isEqualTo(REJECTED);
+
+            // Then. 현재 UUID와 상태를 보존하고 금융 이체는 시작하지 않는다.
+            assertThat(master(observer, claim.payoutId())).isEqualTo(before);
+            assertThat(history(observer, claim.payoutId())).isEqualTo(beforeHistory);
+            assertNoTransfer(observer);
+            verify(transfers, never()).transfer(any());
+        }
+
+        /**
+         * <p><strong>목적</strong> 재거래 TX2 또는 TX3 커밋 후 응답 오류가 자동 재실행으로 이어지지 않게 한다.</p>
+         * <p><strong>검증 배경</strong> 원장 커밋과 호출자의 오류 관측은 동시에 성립할 수 있다.</p>
+         * <p><strong>사전 조건</strong> TX2 완료 이력 또는 TX3 실패 이력 저장 후 afterCommit 오류를 주입한다.</p>
+         * <p><strong>기대 결과</strong> 결과를 UNKNOWN으로 구분하며 재거래 TX2를 한 번 실행한다.</p>
+         * <p><strong>정합성 위험</strong> 성공 원장을 FAILED로 덮거나 미확정 실패에 자동으로 다음 UUID를 부여할 수 있다.</p>
+         */
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void uncertainRetryTx2OrTx3CommitDoesNotStartAnotherAttempt(boolean failTx2Body) {
+            // Given. 시험의 COMMIT 오류 위치를 선택한다.
+            var claim = failedClaim();
+            onHistoryFlushed(entry -> {
+                if ("COMPLETED".equals(entry.getTranStatus())) {
+                    if (failTx2Body) {
+                        throw new IllegalStateException("retry TX2 failure");
+                    }
+                    failCommitCallback(true);
+                } else if ("FAILED".equals(entry.getTranStatus())) {
+                    failCommitCallback(true);
+                }
+            });
+
+            // When. 재거래 응답에 커밋 단계 오류를 반환한다.
+            var error = assertThrows(PayoutExecutionException.class,
+                    () -> service.requestRetry(customer, claim.payoutId(), claim.tranUuid()));
+
+            // Then. 기존 UUID 재요청은 거부되며 각 물리 트랜잭션 원장은 관측한 상태대로 남는다.
+            assertThat(error.getAttemptNo()).isEqualTo(2);
+            if (failTx2Body) {
+                assertThat(error.getOutcome()).isEqualTo(ROLLED_BACK);
+                assertThat(error.getFailureRecordOutcome()).isEqualTo(OUTCOME_UNKNOWN);
+                assertAttempt(claim.payoutId(), error.getTranUuid(), 2, "PROCESSING", "FAILED");
+                assertNoTransfer(observer);
+            } else {
+                assertThat(error.getOutcome()).isEqualTo(PayoutExecutionException.Outcome.OUTCOME_UNKNOWN);
+                assertThat(error.getFailureRecordOutcome()).isEqualTo(PayoutExecutionException.FailureRecordOutcome.NOT_ATTEMPTED);
+                assertAttempt(claim.payoutId(), error.getTranUuid(), 2, "PROCESSING", "COMPLETED");
+                assertThat(entryTypes(observer, error.getTranUuid())).containsExactlyInAnyOrder("DEBIT", "CREDIT");
+                assertThat(balance(observer, debit)).isEqualTo(9900);
+                assertThat(balance(observer, credit)).isEqualTo(600);
+            }
+            assertThrows(IllegalStateException.class,
+                    () -> service.requestRetry(customer, claim.payoutId(), claim.tranUuid()));
+            verify(transfers).transfer(any());
+            assertThat(history(observer, claim.payoutId())).hasSize(4);
+        }
+
+        /**
+         * <p><strong>목적</strong> 첫 재선점 도중 동일 고객 요청 또는 오래된 TX2가 실제 마스터 잠금을 기다리는지 확인한다.</p>
+         * <p><strong>검증 배경</strong> 같은 FAILED를 본 두 요청이 서로 다른 UUID와 중복 시도번호를 만들면 안 된다.</p>
+         * <p><strong>사전 조건</strong> 재선점 flush 후 첫 호출을 대기시키고 경쟁 SQL이 MySQL에 도달하도록 실행한다.</p>
+         * <p><strong>기대 결과</strong> 경쟁 호출은 해제 뒤 현재 UUID를 확인하고 거부되며 선점은 한 건이다.</p>
+         * <p><strong>정합성 위험</strong> 잠금 밖에서 검증하면 시도번호 중복 및 과거 지급 재실행이 발생할 수 있다.</p>
+         */
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void retryClaimSerializesWithDuplicateCustomerRequestOrStaleTx2(boolean staleTx2) throws Exception {
+            // Given. 최초 재선점이 SQL을 완료한 뒤 커밋 전까지 마스터 행을 잠그게 한다.
+            var claim = failedClaim();
+            var flushed = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            holdAfterFlush("PROCESSING", flushed, release);
+            PayoutClaimResult winner;
+
+            // When. 두 번째 요청의 실제 InnoDB 행 잠금 대기를 확인한 후 먼저 잡은 쪽을 해제한다.
+            try (var workers = Executors.newFixedThreadPool(2)) {
+                var first = workers.submit(() -> service.requestRetry(customer, claim.payoutId(), claim.tranUuid()));
+                try {
+                    await(flushed);
+                    assertMasterLocked(claim.payoutId());
+                    var second = workers.submit(() -> assertThrows(IllegalStateException.class, () -> {
+                        if (staleTx2) {
+                            execute(claim);
+                        } else {
+                            service.requestRetry(customer, claim.payoutId(), claim.tranUuid());
+                        }
+                    }));
+                    awaitMasterLockWait(claim.payoutId());
+                    assertThat(second.isDone()).isFalse();
+                    release.countDown();
+                    winner = first.get(15, TimeUnit.SECONDS);
+                    second.get(15, TimeUnit.SECONDS);
+                } finally {
+                    release.countDown();
+                }
+            }
+
+            // Then. 기존 UUID 외에 한 UUID만 생기며 계좌에 실제로 한 번 반영한다.
+            assertThat(winner.attemptNo()).isEqualTo(2);
+            assertAttempt(claim.payoutId(), winner.tranUuid(), 2, "PROCESSING", "COMPLETED");
+            assertThat(history(observer, claim.payoutId())).hasSize(4);
+            assertPaid(winner);
+            verify(transfers).transfer(any());
+        }
+
+        /**
+         * <p><strong>목적</strong> 재거래 TX2와 TX3가 같은 마스터를 잠그고 현재 시도에만 종료 상태를 기록한다.</p>
+         * <p><strong>검증 배경</strong> 지급 마스터를 재사용하므로 이전 시도의 지연된 TX3와 현재 종료 경로를 구분해야 한다.</p>
+         * <p><strong>사전 조건</strong> attempt 2를 독립 커밋하고 TX2 또는 TX3를 실제 SQL flush 뒤 대기시킨다.</p>
+         * <p><strong>기대 결과</strong> 다른 요청이 실제 DB에서 대기하며 선행 트랜잭션의 상태만 남는다.</p>
+         * <p><strong>정합성 위험</strong> 새 UUID를 오래된 오류가 종료하거나 완료 거래에 FAILED가 기록될 수 있다.</p>
+         */
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void retryTx2AndTx3SerializeAndLateOldTx3CannotChangeNewAttempt(boolean tx2First) throws Exception {
+            // Given. 첫 실패 UUID와 새 선점 UUID의 TX3 증거를 구분한다.
+            var old = failedClaim();
+            var claim = retryClaims.claim(customer, old.payoutId(), old.tranUuid(), FAILURE_TIME, new PayoutClaimWrite());
+            assertThat(record(rollbackEvidence(old))).isEqualTo(REJECTED);
+            var rollback = rollbackEvidence(claim);
+            var flushed = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            holdAfterFlush(tx2First ? "COMPLETED" : "FAILED", flushed, release);
+
+            // When. 경쟁 요청이 같은 PK 잠금을 얻기 위해 기다릴 때까지 선행 트랜잭션을 유지한다.
+            try (var workers = Executors.newFixedThreadPool(2)) {
+                var first = workers.submit(() -> {
+                    if (tx2First) {
+                        assertThat(execute(claim).outcome()).isEqualTo(COMPLETED);
+                    } else {
+                        assertThat(record(rollback)).isEqualTo(RECORDED);
+                    }
+                });
+                try {
+                    await(flushed);
+                    var second = workers.submit(() -> {
+                        if (tx2First) {
+                            assertThat(record(rollback)).isEqualTo(REJECTED);
+                        } else {
+                            assertThrows(IllegalStateException.class, () -> execute(claim));
+                        }
+                    });
+                    awaitMasterLockWait(claim.payoutId());
+                    assertThat(second.isDone()).isFalse();
+                    release.countDown();
+                    first.get(15, TimeUnit.SECONDS);
+                    second.get(15, TimeUnit.SECONDS);
+                } finally {
+                    release.countDown();
+                }
+            }
+
+            // Then. 기존 이력과 현재 시도의 단일 결과만 남고 완료된 경우에만 정확히 한 번 지급한다.
+            assertAttempt(old.payoutId(), old.tranUuid(), 1, "PROCESSING", "FAILED");
+            assertAttempt(old.payoutId(), claim.tranUuid(), 2, "PROCESSING", tx2First ? "COMPLETED" : "FAILED");
+            if (tx2First) {
+                assertPaid(claim);
+            } else {
+                assertNoTransfer(observer);
+            }
+            verify(transfers, times(tx2First ? 1 : 0)).transfer(any());
+        }
+
+        /**
+         * <p><strong>목적</strong> 재거래 TX2에서 실제 MySQL 1213·1205가 발생해도 재이체하지 않는다.</p>
+         * <p><strong>검증 배경</strong> 재선점과 TX2가 서로 다른 물리 트랜잭션이어도 롤백 및 실패 확정 기준은 같다.</p>
+         * <p><strong>사전 조건</strong> 보조 계좌를 독립 트랜잭션에서 잠그고 완료 SQL 이후 잠금 대기 또는 교차 잠금을 만든다.</p>
+         * <p><strong>기대 결과</strong> 해당 오류 코드로 현재 시도만 FAILED가 되고 부분 이체가 남지 않는다.</p>
+         * <p><strong>정합성 위험</strong> 문장만 롤백한 상태로 실패를 기록하거나 같은 UUID로 이체를 자동 반복할 수 있다.</p>
+         */
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void retryTx2DoesNotAutomaticallyRepeatAfterMysqlDeadlockOrLockTimeout(boolean deadlock) throws Exception {
+            // Given. 상대 트랜잭션은 보조 계좌를 잠근다. 데드락에서는 더 많은 변경 행으로 희생자를 고정한다.
+            var claim = failedClaim();
+            String guard = debit + "-G";
+            addAccount(guard, funder);
+            if (deadlock) {
+                for (int index = 0; index < 20; index++) {
+                    addAccount(guard + "-" + index, funder);
+                }
+            }
+            var locked = new CountDownLatch(1);
+            var tx2Flushed = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            onHistoryFlushed(entry -> {
+                if ("COMPLETED".equals(entry.getTranStatus())) {
+                    tx2Flushed.countDown();
+                    var timeout = jdbc.queryForObject("SELECT @@session.innodb_lock_wait_timeout", Integer.class);
+                    jdbc.execute("SET SESSION innodb_lock_wait_timeout = 2");
+                    try {
+                        lockAccount(guard);
+                    } finally {
+                        jdbc.execute("SET SESSION innodb_lock_wait_timeout = " + timeout);
+                    }
+                }
+            });
+
+            // When. 완료 SQL 뒤 잠금 충돌을 발생시킨다.
+            try (var worker = Executors.newSingleThreadExecutor()) {
+                var competitor = worker.submit(() -> new TransactionTemplate(transactions).executeWithoutResult(status -> {
+                    if (deadlock) {
+                        jdbc.update("UPDATE accounts SET balance = balance + 1 WHERE account_no LIKE ?", guard + "-%");
+                    }
+                    lockAccount(guard);
+                    locked.countDown();
+                    if (deadlock) {
+                        await(tx2Flushed);
+                        lockAccount(debit);
+                    } else {
+                        await(release);
+                    }
+                }));
+                try {
+                    await(locked);
+                    var error = assertThrows(PayoutExecutionException.class,
+                            () -> service.requestRetry(customer, claim.payoutId(), claim.tranUuid()));
+
+                    // Then. 오류에 대응하는 FAILED만 커밋되고 완료·금융 원장과 잔액은 원복된다.
+                    assertThat(error.getOutcome()).isEqualTo(ROLLED_BACK);
+                    assertThat(error.getReason()).isEqualTo(deadlock ? PayoutExecutionException.Reason.DEADLOCK
+                            : PayoutExecutionException.Reason.LOCK_TIMEOUT);
+                    assertThat(error.getFailureRecordOutcome()).isEqualTo(RECORDED);
+                    assertAttempt(claim.payoutId(), error.getTranUuid(), 2, "PROCESSING", "FAILED");
+                    assertThat(history(observer, claim.payoutId()).getLast()).containsEntry("error_code",
+                            deadlock ? "MYSQL_1213" : "MYSQL_1205");
+                    assertNoTransfer(observer);
+                    verify(transfers).transfer(any());
+                } finally {
+                    tx2Flushed.countDown();
+                    release.countDown();
+                }
+                competitor.get(15, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    PayoutClaimResult failedClaim() {
+        var claim = claimOnly();
+        assertThat(record(rollbackEvidence(claim))).isEqualTo(RECORDED);
+        return claim;
+    }
+
+    void assertAttempt(long payoutId, UUID uuid, int attemptNo, String... statuses) {
+        var attemptRows = history(observer, payoutId).stream()
+                .filter(row -> uuid.toString().equals(row.get("uuid"))).toList();
+        assertThat(attemptRows).extracting(row -> row.get("tran_status")).containsExactly((Object[]) statuses);
+        for (int index = 0; index < attemptRows.size(); index++) {
+            assertThat(attemptRows.get(index)).containsEntry("attempt_no", (long) attemptNo)
+                    .containsEntry("tran_seq", (long) index + 1);
+        }
+    }
+
+    private void assertPaid(PayoutClaimResult claim) {
+        assertThat(master(observer, claim.payoutId())).containsEntry("payout_status", "COMPLETED");
+        assertThat(entryTypes(observer, claim.tranUuid())).containsExactlyInAnyOrder("DEBIT", "CREDIT");
+        assertThat(observer.queryForList("SELECT CAST(tran_date AS CHAR) FROM account_entries WHERE tran_uuid = UUID_TO_BIN(?)",
+                String.class, claim.tranUuid().toString())).containsExactly(claim.tranDate().toString(), claim.tranDate().toString());
+        assertThat(balance(observer, debit)).isEqualTo(9900);
+        assertThat(balance(observer, credit)).isEqualTo(600);
+    }
+
+    private void failCommitCallback(boolean afterCommit) {
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void beforeCommit(boolean readOnly) {
+                if (!afterCommit) {
+                    throw new DataAccessResourceFailureException("injected beforeCommit failure");
+                }
+            }
+
+            @Override
+            public void afterCommit() {
+                if (afterCommit) {
+                    throw new DataAccessResourceFailureException("injected afterCommit failure");
+                }
+            }
+        });
+    }
+
+    private void addAccount(String account, String owner) {
+        jdbc.update("""
+                INSERT INTO accounts (
+                    account_no, customer_no, account_open_date, account_type, status, balance,
+                    created_datetime, updated_datetime
+                ) VALUES (?, ?, '2026-10-01', 'DEPOSIT', 'ACTIVE', 0, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                """, account, owner);
+    }
+
+    private void lockAccount(String account) {
+        jdbc.queryForObject("SELECT account_no FROM accounts WHERE account_no = ? FOR UPDATE", String.class, account);
+    }
+
     RuntimeException forceTx2Rollback() {
         var cause = new IllegalStateException("test-only internal error after transfer");
         when(payoutClock.instant()).thenReturn(RECEPTION).thenAnswer(invocation -> {
@@ -716,7 +1402,7 @@ class PayoutFailureIntegrationTest {
                        processed_by_type, processed_by_id, error_code, error_message,
                        CAST(created_datetime AS CHAR) AS created_at,
                        CAST(updated_datetime AS CHAR) AS updated_at
-                FROM events_payouts_history WHERE payout_id = ? ORDER BY tran_seq
+                FROM events_payouts_history WHERE payout_id = ? ORDER BY attempt_no, tran_seq
                 """, payoutId);
     }
 
@@ -750,16 +1436,20 @@ class PayoutFailureIntegrationTest {
     }
 
     private void appendHistory(long payoutId, int sequence, int attempt, String status, String period) {
+        appendHistory(payoutId, sequence, attempt, status, period, null);
+    }
+
+    private void appendHistory(long payoutId, int sequence, int attempt, String status, String period, UUID uuid) {
         jdbc.update("""
                 INSERT INTO events_payouts_history (
                     payout_id, tran_date, attempt_no, tran_uuid, tran_seq, tran_status,
                     customer_no, event_product_id, payout_period_key,
                     processed_by_type, processed_by_id, created_datetime, updated_datetime
                 )
-                SELECT payout_id, tran_date, ?, tran_uuid, ?, ?, customer_no, event_product_id, ?,
+                SELECT payout_id, tran_date, ?, COALESCE(UUID_TO_BIN(?), tran_uuid), ?, ?, customer_no, event_product_id, ?,
                        'SYSTEM', 'TEST', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)
                 FROM events_payouts WHERE payout_id = ?
-                """, attempt, sequence, status, period, payoutId);
+                """, attempt, uuid == null ? null : uuid.toString(), sequence, status, period, payoutId);
     }
 
     private void insertEntry(PayoutClaimResult claim, String account, String owner, String type, long amount) {

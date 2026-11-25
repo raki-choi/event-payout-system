@@ -50,4 +50,5 @@ public interface AccountEntryRepository
     );
 
     boolean existsByTranUuid(UUID uuid);
+    boolean existsByTranUuidIn(Collection<UUID> uuids);
 }

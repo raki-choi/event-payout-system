@@ -13,7 +13,8 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - **Step 7-1:** 일일 캐시 최초 지급 선점 TX1과 UTC 런타임 설정. TX1은 계좌이체를 호출하지 않는다.
 - **Step 7-2:** 지급 TX2 원자적 이체·완료 및 실행 결과 구분.
 - **Step 7-3:** 미지급을 재검증한 TX3 실패 확정 및 원래 TX2 결과 보존.
-- **PLANNED:** FAILED 재거래, COMMIT 불명확 결과 대사, Codex 변경 검증 루프.
+- **Step 7-4:** 명시적 FAILED 고객 재거래 선점과 시도번호를 사용하는 TX2·TX3.
+- **PLANNED:** COMMIT 불명확 결과 대사, Codex 변경 검증 루프.
 - **범위 밖:** Redis/Kafka/Outbox, AWS, 분개·배치 정산 기반 재설계. 추가하려면 사용자 승인 필요.
 
 ## 2. 불변조건
@@ -39,6 +40,7 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 | `events_payouts_history.tran_seq` | `tran_uuid` | 해당 `events_payouts` ROW |
 
 - 모든 작성 경로에서 공통 부모 ROW를 먼저 잠근 뒤 최신 상태·UUID·업무 조건을 재검증하고, 최신 MAX 조회 → 채번 → INSERT를 동일 물리 DB 트랜잭션에서 수행한다. 잠금은 COMMIT/ROLLBACK까지 유지한다. 마스터가 없는 최초 요청은 기존 업무 UNIQUE로 선점하고 최초 이력(시도번호 1, 상태순번 1)을 함께 기록한다.
+- 지급 이력의 `tran_seq`는 운영 조회에서 UUID별 상태 이벤트 순서를 나타낸다. 새 UUID의 첫 PROCESSING 이력은 순번 1이고 이후에는 최신 순번 + 1로 채번한다. 과거 이력은 엄격한 증가와 중복 금지를 검증하며, 중간 순번 누락은 허용한다. 기존 이력은 보존하고 UUID·ATTEMPT_NO·상태 전이·계좌원장 검증은 엄격히 유지한다.
 - 현재 `DepositTransferService`는 계좌번호 오름차순 잠금 후 `findMaxTranSeq`와 `Math.addExact(maxSeq, 1)`을 수행하며 `AccountRepository`는 `PESSIMISTIC_WRITE`를 사용한다. 모든 작성 경로의 잠금 준수와 최신 조회가 보호의 전제다. 기존 동시 이체 테스트는 존재하지만 이번 문서 검토에서 재실행하지 않았다.
 - TX1 재거래는 마스터를 잠근 뒤 FAILED 및 미지급을 재검증하고 새 UUID와 증가한 ATTEMPT_NO를 발급한다. 서로 다른 UUID가 같은 시도번호를 가져도 UNIQUE `(tran_uuid,tran_seq)`는 이를 차단하지 못한다. TX2/TX3/Step 8 대사는 같은 마스터 잠금 후 현재 UUID와 상태를 다시 확인하고 허용된 상태 전이에만 다음 TRAN_SEQ를 발급한다. 이전 시도의 지연된 처리가 새 시도를 변경하지 않도록 한다.
 - 잠금 획득 이후 직전 커밋을 반영하는 데이터 가시성이 필요하다. TX2 외부 물리 트랜잭션에서 READ_COMMITTED를 명시하고 검증한다. 내부 `REQUIRED` 서비스의 격리수준 선언이 외부 트랜잭션을 변경하지 않는다. TX1/TX3/대사에도 같은 최신 조회 원칙을 적용한다.
@@ -54,6 +56,12 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - **TX1 COMMIT 응답 유실/결과 불명확:** 동일 업무키로 기존 마스터·UUID·첫 PROCESSING 이력의 존재와 일관성을 먼저 조회한다. 사전 확인 없이 새 마스터를 INSERT하거나 같은 지급 시도를 자동 재실행/중복 TX2 호출하지 않는다. 일치하는 마스터와 최초 이력이 확인되면 기존 건으로 반환하고, 행이 없거나 조회가 실패하면 결과 보류를 반환한다. 별도 영속 관리나 운영 처리는 Step 7-1 범위 밖이다.
 - `hasInitialHistory()`는 마스터의 현재 UUID에 대해 `attempt_no=1`, `tran_seq=1`, `PROCESSING` 이력을 확인하는 최초 선점 전용 검사다. FAILED 재거래의 불명확 결과를 조회할 때는 해당 시도의 UUID·시도번호와 순번 1의 PROCESSING 이력을 일치시켜야 한다. 최초 시도 전용 검사를 그대로 적용하면 정상 커밋된 재거래도 보류될 수 있다.
 
+**별도 TX1 — FAILED 고객 재거래 선점 (Step 7-4)**
+- 신뢰된 내부 호출자가 확인된 고객번호와 기존 지급 ID, 이전 FAILED UUID를 전달한다. KST [00:00:00, 23:56:00)에만 접수하며 일반 출석체크는 재거래를 시작하지 않는다.
+- 별도 `REQUIRES_NEW / READ_COMMITTED`에서 마스터를 잠근 뒤 고객·FAILED 상태·UUID, 전체 시도 이력과 계좌원장의 부재를 확인한다. 기존 상품·이벤트·고객이 현재 자격을 충족하고, 기존 출금계좌가 이벤트에 연결되며 기존 수취계좌가 본인 소유 ACTIVE 계좌여야 한다.
+- 같은 마스터에서 최대 `attempt_no + 1`, 새 UUID, `tran_seq=1`을 발급한다. 기존 거래일·기간키·금액·계좌·생성일과 모든 과거 이력을 보존하며 PROCESSING 마스터와 새 이력을 함께 커밋한다.
+- 커밋 결과가 불명확하면 후보 UUID와 새 시도의 최초 이력을 별도 읽기 트랜잭션으로 확인한다. 일치하면 `EXISTING`, 증거를 확인하지 못하면 `OUTCOME_PENDING`이다. 두 결과 모두 TX2를 시작하지 않는다. 다음 명시적 요청도 잠금 후 현재 UUID와 상태를 검증한다.
+
 **TX1 입력값의 업무 검증 책임 (서버 측):**
 - ACTIVE 이벤트·상품·고객을 확인한다. 출금은 `event_main.event_account`로 조회한 실제 `accounts` PK를 사용하고, 수취는 고객 소유 ACTIVE 계좌 중 Java 문자열 오름차순 첫 계좌를 사용한다. 두 PK가 같으면 거부하며 별도 당첨자 원장은 사용하지 않는다.
 - 최초 후보에서 1원부터 `payout_max_amount`까지 균등 추첨한다. 기존 원장 조회, 커밋 불명확 확인, 별도 재거래에는 재추첨이 없다.
@@ -62,7 +70,7 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 **TX2 — 출금·입금 (Step 7-2)**
 - TX1이 정상 COMMIT되어 CLAIMED가 반환된 호출만 별도 REQUIRES_NEW / READ_COMMITTED 경계에서 시작한다. EXISTING과 OUTCOME_PENDING은 조회 결과로 반환한다.
 - 지급 마스터 `FOR UPDATE` 후 UUID 및 PROCESSING 확인. 이후 계좌번호 오름차순 잠금.
-- Step 7-2는 최초 CLAIMED 전용이다. 잠긴 마스터와 현재 UUID의 최신 PROCESSING 이력이 일치해야 하며, 같은 UUID의 모든 이력은 `attempt_no=1`이어야 한다. Step 7-4에서는 재거래 선점이 확정한 UUID와 시도번호를 TX2에 함께 전달하고, 잠긴 마스터·현재 이력과 대조한 뒤 그 UUID의 다음 순번을 사용한다.
+- 최초 또는 재거래 선점의 CLAIMED가 전한 현재 UUID와 시도번호를 잠긴 마스터 및 동일 UUID의 PROCESSING 이력과 대조한다. TX2는 해당 UUID의 다음 순번을 사용한다.
 - 기존 `DepositTransferService.transfer()`를 **같은 TX2 트랜잭션에 참여**시킨다. 해당 메서드는 현재 `@Transactional(isolation = READ_COMMITTED)`이며 기본 전파 `REQUIRED`다. TX2도 격리수준·전파 설정을 일관되게 정의하고 테스트한다.
 - 계좌 잔액 및 `account_entries` 2건 처리 후 마스터 COMPLETED, 동일 UUID의 COMPLETED 이력 INSERT. 하나의 COMMIT으로 확정.
 - 데드락이면 TX2 전체를 ROLLBACK한 뒤 종료. 반복문, 백오프, `@Retryable`, 기존 삭제된 RetryService의 재도입 금지.
@@ -70,7 +78,7 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 
 **TX3 — 확정 오류 후처리 (Step 7-3)**
 - 오케스트레이터는 TX2 프록시가 종료되고 `ROLLED_BACK`으로 판정된 뒤 주 DB의 독립 조회에서 해당 UUID의 계좌 원장 흔적을 확인한다. 흔적이 없을 때만 별도 빈의 `REQUIRES_NEW / READ_COMMITTED` TX3를 시작한다.
-- TX3는 TX2와 같은 지급 마스터 행을 잠근다. 현재 UUID의 최초 이력은 `tran_seq=1`, `attempt_no=1`, PROCESSING이어야 한다. 동일 UUID의 모든 이력이 현재 시도·업무키·업무일과 일치하는 PROCESSING인지 확인한다. 과거 COMPLETED·FAILED·REVIEW_REQUIRED 이력이나 계좌 원장 흔적이 한 건이라도 있으면 실패 확정을 거부한다. 검증 성공 시 기존 이력을 보존하고 마지막 `tran_seq + 1`에 FAILED 이력을 INSERT한 뒤 마스터 변경과 함께 커밋한다.
+- TX3는 TX2와 같은 지급 마스터 행을 잠근다. 현재 UUID의 최초 이력은 `tran_seq=1`의 PROCESSING이고 TX2가 전한 시도번호와 일치해야 한다. 동일 UUID의 모든 이력이 현재 시도·업무키·업무일과 일치하는 PROCESSING인지 확인한다. 해당 UUID에 COMPLETED·FAILED·REVIEW_REQUIRED 이력이나 계좌 원장 흔적이 한 건이라도 있으면 실패 확정을 거부한다. 검증 성공 시 기존 이력을 보존하고 마지막 `tran_seq + 1`에 FAILED 이력을 INSERT한 뒤 마스터 변경과 함께 커밋한다.
 - 마스터의 최초 접수 시각, 거래일, 금액과 계좌는 유지한다. 실패 확정 UTC 시각과 실제 TX2 분류에 대응하는 제한된 코드·메시지를 저장한다.
 - `ROLLED_BACK`은 **이번 TX2 호출**의 롤백을 뜻한다. 이미 완료된 지급에 예전 CLAIMED를 전달해도 현재 호출은 상태 검증에서 롤백될 수 있다. TX3는 이 결과만으로 FAILED를 확정할 수 없다. 잠긴 마스터가 동일 UUID의 PROCESSING이며 최신 이력과 일치하는지 확인하고, 해당 UUID의 계좌 원장을 대조해 미지급을 확정해야 한다. 기존 COMPLETED 마스터·이력이나 지급 증거가 있으면 FAILED를 기록하지 않는다.
 - MySQL 1213(데드락)은 보통 희생 트랜잭션 전체가 롤백되지만, MySQL 1205(잠금 대기 초과)는 기본 동작에서 문장만 롤백될 수 있다. 예외 종류만 보고 TX3 진입하지 말고 Spring의 실제 전체 트랜잭션 종료를 보장할 것.

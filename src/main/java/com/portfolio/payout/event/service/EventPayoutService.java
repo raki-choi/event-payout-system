@@ -9,6 +9,8 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
+import java.time.Instant;
+import java.util.UUID;
 
 @Service
 public class EventPayoutService {
@@ -17,15 +19,17 @@ public class EventPayoutService {
     private static final int MYSQL_DUPLICATE_KEY = 1062;
 
     private final PayoutClaimService claims;
+    private final PayoutRetryClaimService retryClaims;
     private final PayoutExecutionService execution;
     private final PayoutFailureService failureRecorder;
     private final Clock clock;
     private final long dailyProductId;
 
-    EventPayoutService(PayoutClaimService claims, PayoutExecutionService execution,
+    EventPayoutService(PayoutClaimService claims, PayoutRetryClaimService retryClaims, PayoutExecutionService execution,
                        PayoutFailureService failureRecorder, Clock clock,
                        @Value("${event-payout.daily-product-id}") long dailyProductId) {
         this.claims = claims;
+        this.retryClaims = retryClaims;
         this.execution = execution;
         this.failureRecorder = failureRecorder;
         this.clock = clock;
@@ -35,14 +39,47 @@ public class EventPayoutService {
     /** Called by an internal caller supplying a verified customer identity. */
     @Transactional(propagation = Propagation.NEVER)
     public PayoutClaimResult requestCheckIn(String customerNo) {
-        if (customerNo == null || customerNo.isBlank() || customerNo.length() > 20) {
-            throw new IllegalArgumentException("검증된 고객번호가 필요합니다.");
-        }
+        requireCustomerNo(customerNo);
         if (dailyProductId <= 0) {
             throw new IllegalStateException("일일 지급 상품이 설정되지 않았습니다.");
         }
         var attempt = new PayoutClaimAttempt(customerNo, dailyProductId, clock.instant());
-        PayoutClaimResult claim = claimPayout(attempt);
+        return executeClaimed(claimPayout(attempt));
+    }
+
+    /** 신뢰된 내부 호출자가 기존 실패 시도를 지정한 고객 재거래 요청을 처리한다. */
+    @Transactional(propagation = Propagation.NEVER)
+    public PayoutClaimResult requestRetry(String customerNo, long payoutId, UUID failedUuid) {
+        requireCustomerNo(customerNo);
+        if (payoutId <= 0 || failedUuid == null) {
+            throw new IllegalArgumentException("재거래 지급 ID와 이전 실패 UUID가 필요합니다.");
+        }
+        return executeClaimed(claimRetry(customerNo, payoutId, failedUuid, clock.instant()));
+    }
+
+    private void requireCustomerNo(String customerNo) {
+        if (customerNo == null || customerNo.isBlank() || customerNo.length() > 20) {
+            throw new IllegalArgumentException("검증된 고객번호가 필요합니다.");
+        }
+    }
+
+    private PayoutClaimResult claimRetry(String customerNo, long payoutId, UUID failedUuid, Instant receivedAt) {
+        var write = new PayoutClaimWrite();
+        try {
+            return retryClaims.claim(customerNo, payoutId, failedUuid, receivedAt, write);
+        } catch (RuntimeException failure) {
+            if (write.candidateUuid() == null || write.rolledBackBeforeCommit()) {
+                throw failure;
+            }
+            try {
+                return retryClaims.findRecordedClaim(customerNo, payoutId, write);
+            } catch (DataAccessException | TransactionException unavailable) {
+                return PayoutClaimResult.pendingRetry(payoutId, write);
+            }
+        }
+    }
+
+    private PayoutClaimResult executeClaimed(PayoutClaimResult claim) {
         if (claim.outcome() != PayoutClaimResult.Outcome.CLAIMED) {
             return claim;
         }

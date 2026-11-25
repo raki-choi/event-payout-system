@@ -23,6 +23,7 @@ public final class PayoutExecutionException extends RuntimeException {
 
     private final long payoutId;
     private final UUID tranUuid;
+    private final Integer attemptNo;
     private final Outcome outcome;
     private final Reason reason;
     private FailureRecordOutcome failureRecordOutcome = FailureRecordOutcome.NOT_ATTEMPTED;
@@ -31,6 +32,7 @@ public final class PayoutExecutionException extends RuntimeException {
         super("지급 실행 결과: " + outcome + " (" + reason + ")", cause);
         this.payoutId = claim.payoutId();
         this.tranUuid = claim.tranUuid();
+        this.attemptNo = claim.attemptNo();
         this.outcome = outcome;
         this.reason = reason;
     }
@@ -59,6 +61,7 @@ public final class PayoutExecutionException extends RuntimeException {
 
     public long getPayoutId() { return payoutId; }
     public UUID getTranUuid() { return tranUuid; }
+    public Integer getAttemptNo() { return attemptNo; }
     public Outcome getOutcome() { return outcome; }
     public Reason getReason() { return reason; }
     public FailureRecordOutcome getFailureRecordOutcome() { return failureRecordOutcome; }
