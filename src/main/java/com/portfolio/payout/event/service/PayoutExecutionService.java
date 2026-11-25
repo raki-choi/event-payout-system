@@ -20,6 +20,8 @@ import java.time.temporal.ChronoUnit;
 @Service
 class PayoutExecutionService {
 
+    private static final int INITIAL_ATTEMPT_NO = 1;
+
     private final EventPayoutRepository payouts;
     private final EventPayoutHistoryRepository history;
     private final DepositTransferService transfers;
@@ -51,6 +53,9 @@ class PayoutExecutionService {
                         && entry.getPayoutPeriodKey().equals(payout.getPayoutPeriodKey())
                         && entry.getTranDate().equals(payout.getTranDate()))
                 .orElseThrow(() -> new IllegalStateException("현재 지급 시도의 처리 이력이 일치하지 않습니다."));
+        if (history.existsByTranUuidAndAttemptNoNot(payout.getTranUuid(), INITIAL_ATTEMPT_NO)) {
+            throw new IllegalStateException("최초 지급 UUID에 다른 시도번호의 이력이 존재합니다.");
+        }
         int nextSequence = Math.addExact(latest.getTranSeq(), 1);
 
         transfers.transfer(new TransferCommand(payout.getDebitAccountNo(), payout.getCreditAccountNo(),

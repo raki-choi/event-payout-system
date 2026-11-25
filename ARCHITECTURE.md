@@ -61,6 +61,7 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 **TX2 — 출금·입금 (Step 7-2)**
 - TX1이 정상 COMMIT되어 CLAIMED가 반환된 호출만 별도 REQUIRES_NEW / READ_COMMITTED 경계에서 시작한다. EXISTING과 OUTCOME_PENDING은 조회 결과로 반환한다.
 - 지급 마스터 `FOR UPDATE` 후 UUID 및 PROCESSING 확인. 이후 계좌번호 오름차순 잠금.
+- Step 7-2는 최초 CLAIMED 전용이다. 잠긴 마스터와 현재 UUID의 최신 PROCESSING 이력이 일치해야 하며, 같은 UUID의 모든 이력은 `attempt_no=1`이어야 한다. Step 7-4에서는 재거래 선점이 확정한 UUID와 시도번호를 TX2에 함께 전달하고, 잠긴 마스터·현재 이력과 대조한 뒤 그 UUID의 다음 순번을 사용한다.
 - 기존 `DepositTransferService.transfer()`를 **같은 TX2 트랜잭션에 참여**시킨다. 해당 메서드는 현재 `@Transactional(isolation = READ_COMMITTED)`이며 기본 전파 `REQUIRED`다. TX2도 격리수준·전파 설정을 일관되게 정의하고 테스트한다.
 - 계좌 잔액 및 `account_entries` 2건 처리 후 마스터 COMPLETED, 동일 UUID의 COMPLETED 이력 INSERT. 하나의 COMMIT으로 확정.
 - 데드락이면 TX2 전체를 ROLLBACK한 뒤 종료. 반복문, 백오프, `@Retryable`, 기존 삭제된 RetryService의 재도입 금지.
@@ -69,6 +70,7 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 **TX3 — 확정 오류 후처리 (PLANNED)**
 - 오케스트레이터는 TX2의 트랜잭션 경계가 완전히 종료된 뒤 오류를 해석한다.
 - **전체 ROLLBACK과 미지급이 확실할 때만** 새 독립 트랜잭션에서 마스터 잠금, UUID/상태 재검증 후 FAILED 및 동일 UUID의 FAILED 이력을 COMMIT.
+- `ROLLED_BACK`은 **이번 TX2 호출**의 롤백을 뜻한다. 이미 완료된 지급에 예전 CLAIMED를 전달해도 현재 호출은 상태 검증에서 롤백될 수 있다. TX3는 이 결과만으로 FAILED를 확정할 수 없다. 잠긴 마스터가 동일 UUID의 PROCESSING이며 최신 이력과 일치하는지 확인하고, 해당 UUID의 계좌 원장을 대조해 미지급을 확정해야 한다. 기존 COMPLETED 마스터·이력이나 지급 증거가 있으면 FAILED를 기록하지 않는다.
 - MySQL 1213(데드락)은 보통 희생 트랜잭션 전체가 롤백되지만, MySQL 1205(잠금 대기 초과)는 기본 동작에서 문장만 롤백될 수 있다. 예외 종류만 보고 TX3 진입하지 말고 Spring의 실제 전체 트랜잭션 종료를 보장할 것.
 - COMMIT 불명확, DB 연결 단절: TX3 즉시 FAILED 금지. 기존 UUID 대사·REVIEW_REQUIRED 후보로 관리.
 - **오류 후처리 분기:** `catch (RuntimeException)` 등으로 포착한 모든 오류를 기계적으로 TX3로 넘기지 않는다. TX2가 Spring 트랜잭션 프록시 경계를 완전히 빠져나왔는지, 실패한 거래의 전체 ROLLBACK이 확정되었는지, COMMIT 결과를 알 수 있는지 구분한다. TX3를 수행하더라도 마스터 UUID·상태 재검증 실패 시 FAILED를 덮어쓰지 않는다.

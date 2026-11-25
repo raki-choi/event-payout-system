@@ -6,7 +6,10 @@ import java.util.UUID;
 public final class PayoutExecutionException extends RuntimeException {
 
     public enum Outcome {
-        ROLLED_BACK, OUTCOME_UNKNOWN
+        /** 이번 TX2 호출의 롤백. 동일 지급 건의 과거 이체 여부는 별도로 확인해야 한다. */
+        ROLLED_BACK,
+        /** 이번 TX2 호출에서 COMMIT 성공 여부를 확인하지 못했다. */
+        OUTCOME_UNKNOWN
     }
 
     public enum Reason {

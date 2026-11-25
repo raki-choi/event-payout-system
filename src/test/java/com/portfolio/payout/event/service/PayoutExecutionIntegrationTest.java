@@ -10,6 +10,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -237,8 +238,8 @@ class PayoutExecutionIntegrationTest {
      * <p><strong>목적</strong> 잠금 하의 상태·UUID 검증이 중복 실행과 다른 UUID의 실행을 거부하는지 확인한다.</p>
      * <p><strong>검증 배경</strong> 같은 진행 건을 둘 이상 실행하거나 다른 지급 시도로 처리하면 중복 송금될 수 있다.</p>
      * <p><strong>사전 조건</strong> 독립 TX1로 선점한 뒤 다른 UUID를 전달하고, 원래 UUID로 정상 실행한다.</p>
-     * <p><strong>기대 결과</strong> 일치하는 최초 실행만 이체하고, 완료 후 같은 UUID 입력은 계좌 변경을 일으키지 않는다.</p>
-     * <p><strong>정합성 위험</strong> 잘못된 UUID나 재호출이 원장과 잔액을 두 번 변경할 수 있다.</p>
+     * <p><strong>기대 결과</strong> 최초 실행만 이체한다. 과거 CLAIMED를 재전달한 호출은 ROLLED_BACK이며 이미 커밋한 원장은 유지된다.</p>
+     * <p><strong>정합성 위험</strong> 재호출의 롤백을 미지급으로 해석하면 완료된 마스터를 FAILED로 덮어쓰거나 다시 이체할 수 있다.</p>
      */
     @Test
     void rejectsMismatchedUuidAndRepeatedExecutionOfCompletedPayout() {
@@ -248,16 +249,64 @@ class PayoutExecutionIntegrationTest {
         var wrong = new PayoutClaimResult(CLAIMED, claim.payoutId(), differentUuid,
                 claim.payoutStatus(), claim.tranDate(), claim.payoutAmount());
 
-        // When. 잘못된 UUID, 일치하는 UUID, 완료 후 같은 UUID 순서로 실행한다.
+        // When. 잘못된 UUID를 거절하고 올바른 UUID의 TX2를 먼저 커밋한다.
         assertThatThrownBy(() -> execute(wrong)).isInstanceOf(IllegalStateException.class);
         assertProcessing(observer, claim.payoutId(), claim.tranUuid());
         assertThat(execute(claim).outcome()).isEqualTo(COMPLETED);
-        assertThatThrownBy(() -> execute(claim)).isInstanceOf(IllegalStateException.class);
-
-        // Then. 성공한 한 호출의 원장만 보인다.
         assertCompleted(observer, claim.payoutId(), claim.tranUuid(), credit);
+        String completionTime = observer.queryForObject(
+                "SELECT CAST(completed_datetime AS CHAR) FROM events_payouts WHERE payout_id = ?",
+                String.class, claim.payoutId());
+
+        // When. 다음 호출로 예전 CLAIMED 결과를 재전달하고 종료 후 실행 예외를 분류한다.
+        when(payoutClock.instant()).thenReturn(RECEPTION.plusSeconds(10));
+        var replay = rejectedExecution(claim);
+
+        // Then. 재호출만 롤백되며 최초 TX2의 커밋 시각·잔액·계좌원장·완료 이력이 유지된다.
+        assertThat(replay.getOutcome()).isEqualTo(ROLLED_BACK);
+        assertThat(replay.getTranUuid()).isEqualTo(claim.tranUuid());
+        assertThat(replay.getPayoutId()).isEqualTo(claim.payoutId());
+        assertThat(replay.getCause()).hasMessage("현재 처리 중인 지급 시도와 일치하지 않습니다.");
+        assertCompleted(observer, claim.payoutId(), claim.tranUuid(), credit);
+        assertThat(observer.queryForObject(
+                "SELECT CAST(completed_datetime AS CHAR) FROM events_payouts WHERE payout_id = ?",
+                String.class, claim.payoutId())).isEqualTo(completionTime);
         verify(transfers, times(1)).transfer(any());
         verify(payoutRandom, times(1)).nextLong(500L);
+    }
+
+    /**
+     * <p><strong>목적</strong> 최초 UUID의 시도번호 혼재와 최신 상태 불일치에서 이체를 차단한다.</p>
+     * <p><strong>검증 배경</strong> 하나의 UUID는 하나의 시도에 속하고 최초 CLAIMED는 시도번호 1을 가리킨다.</p>
+     * <p><strong>사전 조건</strong> 실제 TX1 뒤 같은 UUID에 시도번호 2 또는 FAILED 이력을 넣는다. 시도번호 2 다음에 정상처럼 보이는
+     * 순번을 덧붙이는 경우도 구분한다.</p>
+     * <p><strong>기대 결과</strong> TX2가 이체 전에 롤백되고 기존 마스터·이력·잔액은 보존되며 계좌원장은 추가되지 않는다.</p>
+     * <p><strong>정합성 위험</strong> 모순된 이력에 완료를 붙이면 해당 UUID가 어떤 시도에서 지급됐는지 판별할 수 없다.</p>
+     */
+    @ParameterizedTest
+    @CsvSource({"2, PROCESSING, false", "2, PROCESSING, true", "1, FAILED, false"})
+    void rejectsInconsistentHistoryOfInitialAttempt(int attemptNo, String status, boolean addValidLatest) {
+        // Given. 이전 TX1은 커밋됐으나 최신 상태 또는 같은 UUID 안의 시도번호가 불일치한다.
+        var claim = claimOnly(customer);
+        insertHistory(claim.payoutId(), attemptNo, 2, status);
+        if (addValidLatest) {
+            insertHistory(claim.payoutId(), 1, 3, "PROCESSING");
+        }
+        var originalHistory = history(observer, claim.payoutId(), claim.tranUuid());
+
+        // When. 최초 선점 결과를 사용해 독립 TX2 실행을 시도한다.
+        var rejected = rejectedExecution(claim);
+
+        // Then. 업무 상태를 변경하지 않으며 기존 이력 뒤에 완료나 실패를 쓰지 않는다.
+        assertThat(rejected.getOutcome()).isEqualTo(ROLLED_BACK);
+        assertThat(masterStatus(observer, claim.payoutId())).isEqualTo("PROCESSING");
+        assertThat(observer.queryForObject("SELECT completed_datetime FROM events_payouts WHERE payout_id = ?",
+                String.class, claim.payoutId())).isNull();
+        assertThat(history(observer, claim.payoutId(), claim.tranUuid())).isEqualTo(originalHistory);
+        assertNoEntries(observer, claim.tranUuid());
+        assertThat(balance(observer, debit)).isEqualTo(10000);
+        assertThat(balance(observer, credit)).isEqualTo(500);
+        verify(transfers, never()).transfer(any());
     }
 
     /**
@@ -271,17 +320,7 @@ class PayoutExecutionIntegrationTest {
     void appendsCompletionAfterTheLatestSequenceForTheSameUuid() {
         // Given. 현재 UUID에 최초 이력보다 큰 사전 순번을 만든다.
         var claim = claimOnly(customer);
-        jdbc.update("""
-                INSERT INTO events_payouts_history (
-                    payout_id, tran_date, attempt_no, tran_uuid, tran_seq, tran_status,
-                    customer_no, event_product_id, payout_period_key,
-                    processed_by_type, processed_by_id, created_datetime, updated_datetime
-                )
-                SELECT payout_id, tran_date, 1, tran_uuid, 4, 'PROCESSING',
-                       customer_no, event_product_id, payout_period_key,
-                       'SYSTEM', 'TEST', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)
-                FROM events_payouts WHERE payout_id = ?
-                """, claim.payoutId());
+        insertHistory(claim.payoutId(), 1, 4, "PROCESSING");
 
         // When. 현재 UUID로 지급을 실행한다.
         assertThat(execute(claim).outcome()).isEqualTo(COMPLETED);
@@ -587,6 +626,26 @@ class PayoutExecutionIntegrationTest {
 
     private PayoutClaimResult execute(PayoutClaimResult claim) {
         return execution.execute(claim, new PayoutExecutionService.CompletionObservation());
+    }
+
+    private PayoutExecutionException rejectedExecution(PayoutClaimResult claim) {
+        var observation = new PayoutExecutionService.CompletionObservation();
+        var failure = assertThrows(IllegalStateException.class, () -> execution.execute(claim, observation));
+        return PayoutExecutionException.from(claim, observation, failure);
+    }
+
+    private void insertHistory(long payoutId, int attemptNo, int sequence, String status) {
+        jdbc.update("""
+                INSERT INTO events_payouts_history (
+                    payout_id, tran_date, attempt_no, tran_uuid, tran_seq, tran_status,
+                    customer_no, event_product_id, payout_period_key,
+                    processed_by_type, processed_by_id, created_datetime, updated_datetime
+                )
+                SELECT payout_id, tran_date, ?, tran_uuid, ?, ?,
+                       customer_no, event_product_id, payout_period_key,
+                       'SYSTEM', 'TEST', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)
+                FROM events_payouts WHERE payout_id = ?
+                """, attemptNo, sequence, status, payoutId);
     }
 
     private void afterHistoryFlush(Consumer<EventPayoutHistory> afterFlush) {
