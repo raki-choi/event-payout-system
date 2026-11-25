@@ -1,8 +1,5 @@
 package com.portfolio.payout.event.service;
 
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
-
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -18,9 +15,7 @@ final class PayoutClaimAttempt {
     private final long productId;
     private final LocalDateTime businessTime;
     private final LocalDateTime receivedAtUtc;
-    private UUID candidateUuid;
-    private boolean writesFlushed;
-    private int completion = TransactionSynchronization.STATUS_UNKNOWN;
+    private final PayoutClaimWrite write = new PayoutClaimWrite();
 
     PayoutClaimAttempt(String customerNo, long productId, Instant receivedAt) {
         this.customerNo = customerNo;
@@ -31,21 +26,15 @@ final class PayoutClaimAttempt {
     }
 
     void observeFirstWrite(UUID uuid) {
-        candidateUuid = uuid;
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCompletion(int status) {
-                completion = status;
-            }
-        });
+        write.observeFirstWrite(uuid, 1);
     }
 
     void markWritesFlushed() {
-        writesFlushed = true;
+        write.markWritesFlushed();
     }
 
     boolean rolledBackBeforeCommit() {
-        return !writesFlushed && completion == TransactionSynchronization.STATUS_ROLLED_BACK;
+        return write.rolledBackBeforeCommit();
     }
 
     String customerNo() { return customerNo; }
@@ -53,5 +42,5 @@ final class PayoutClaimAttempt {
     LocalDateTime businessTime() { return businessTime; }
     LocalDateTime receivedAtUtc() { return receivedAtUtc; }
     String periodKey() { return businessTime.toLocalDate().toString(); }
-    UUID candidateUuid() { return candidateUuid; }
+    UUID candidateUuid() { return write.candidateUuid(); }
 }

@@ -70,7 +70,7 @@ public class EventPayout {
         // JPA 기본 생성자
     }
 
-    /** TX1의 '신규 지급 요청'만 생성한다. FAILED 이후 재시도/상태 변경은 Step 7에서 구현한다. */
+    /** 최초 TX1에서 업무키에 대한 마스터를 생성한다. */
     public EventPayout(
             Long eventId,
             Long eventProductId,
@@ -132,6 +132,19 @@ public class EventPayout {
         }
         this.updatedDatetime = Objects.requireNonNull(failedAt, "실패확정일시 필수");
         this.payoutStatus = "FAILED";
+    }
+
+    public void startRetry(UUID failedUuid, UUID newUuid, LocalDateTime startedAt) {
+        if (!"FAILED".equals(payoutStatus) || completedDatetime != null || !tranUuid.equals(failedUuid)
+                || tranUuid.equals(newUuid)) {
+            throw new IllegalStateException("재거래 가능한 실패 시도와 일치하지 않습니다.");
+        }
+        Objects.requireNonNull(newUuid, "새 시도 UUID 필수");
+        Objects.requireNonNull(startedAt, "새 시도 시작일시 필수");
+        this.tranUuid = newUuid;
+        this.processingStartedDatetime = startedAt;
+        this.updatedDatetime = startedAt;
+        this.payoutStatus = "PROCESSING";
     }
 
     public Long getPayoutId() { return payoutId; }
