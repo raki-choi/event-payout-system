@@ -19,6 +19,7 @@ public interface EventPayoutHistoryRepository
     List<EventPayoutHistory> findByTranUuidOrderByTranSeqAsc(UUID tranUuid);
     Optional<EventPayoutHistory> findByTranUuidAndTranSeq(UUID tranUuid, Integer tranSeq);
     Optional<EventPayoutHistory> findTopByTranUuidOrderByTranSeqDesc(UUID tranUuid);
+    boolean existsByTranUuidAndAttemptNoNot(UUID tranUuid, Integer attemptNo);
 
     // 마스터 ID를 통한 전체 이력 조회
     List<EventPayoutHistory> findByPayoutIdOrderByPayoutHistoryIdAsc(Long payoutId);

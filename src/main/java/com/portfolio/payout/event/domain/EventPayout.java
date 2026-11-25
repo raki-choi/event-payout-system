@@ -112,6 +112,19 @@ public class EventPayout {
         return value;
     }
 
+    public void requireProcessingAttempt(UUID expectedUuid) {
+        if (!"PROCESSING".equals(payoutStatus) || !tranUuid.equals(expectedUuid)) {
+            throw new IllegalStateException("현재 처리 중인 지급 시도와 일치하지 않습니다.");
+        }
+    }
+
+    public void complete(UUID expectedUuid, LocalDateTime completedAt) {
+        requireProcessingAttempt(expectedUuid);
+        this.completedDatetime = Objects.requireNonNull(completedAt, "완료일시 필수");
+        this.updatedDatetime = completedAt;
+        this.payoutStatus = "COMPLETED";
+    }
+
     public Long getPayoutId() { return payoutId; }
     public Long getEventId() { return eventId; }
     public Long getEventProductId() { return eventProductId; }

@@ -62,7 +62,7 @@ import static org.mockito.Mockito.when;
 
 /**
  * Step 7-1 TX1을 MySQL에서 검증한다. 시간과 난수 입력 또는 장애 지점은 Mock과 Spy로 제어하며, 마스터·이력의 커밋과 롤백은 트랜잭션 외부의
- * 독립 DB 연결에서 확인한다. TX2·TX3는 호출하지 않는다.
+ * 독립 DB 연결에서 확인한다. 실행 서비스를 Mock으로 대체해 실제 이체 없이 TX1의 응답과 원장을 확인한다.
  */
 @SpringBootTest(properties = "event-payout.daily-product-id=700001")
 class EventPayoutClaimIntegrationTest {
@@ -78,6 +78,7 @@ class EventPayoutClaimIntegrationTest {
 
     @MockitoBean Clock payoutClock;
     @MockitoBean SecureRandom payoutRandom;
+    @MockitoBean PayoutExecutionService payoutExecution;
     @MockitoSpyBean EventPayoutHistoryRepository histories;
 
     @Value("${spring.datasource.url}") String jdbcUrl;
@@ -95,6 +96,7 @@ class EventPayoutClaimIntegrationTest {
 
     @BeforeEach
     void setUp() {
+        when(payoutExecution.execute(any(), any())).thenAnswer(invocation -> invocation.getArgument(0));
         observer = new JdbcTemplate(new DriverManagerDataSource(jdbcUrl, username, password));
         String suffix = UUID.randomUUID().toString().substring(0, 8);
         customer = "TC" + suffix;
