@@ -63,6 +63,8 @@ class PayoutEligibilityPolicy {
         }
         accounts.findById(payout.getCreditAccountNo())
                 .filter(account -> "ACTIVE".equals(account.getStatus())
+                        && payout.getCreditAccountNo().equals(account.getAccountNo())
+                        && !payout.getDebitAccountNo().equals(account.getAccountNo())
                         && customer.getCustomerNo().equals(account.getCustomerNo()))
                 .orElseThrow(() -> new IllegalArgumentException("기존 수취계좌를 사용할 수 없습니다."));
     }

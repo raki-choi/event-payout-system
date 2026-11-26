@@ -1,6 +1,6 @@
 # Event Payout System — Architecture (A안)
 
-> 기준: GitHub `main` PR #9 병합 커밋 `de75145` 및 Step 8-1 작업 브랜치. **구현 완료와 설계 예정은 구분한다.**
+> 기준 GitHub `main`의 Step 8-1 병합 커밋 `9468e60`과 Step 8-2 작업 브랜치.
 > 이 문서는 개인 Spring Boot 포트폴리오의 설계 기준이며, 과거 은행 실무의 Oracle/XA 구조를 그대로 사용한다고 주장하지 않는다.
 
 ## 1. 목표 및 현재 형상
@@ -15,7 +15,8 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 - **Step 7-3:** 미지급을 재검증한 TX3 실패 확정 및 원래 TX2 결과 보존.
 - **Step 7-4:** 명시적 FAILED 고객 재거래 선점과 시도번호를 사용하는 TX2·TX3.
 - **Step 8-1:** 고객 요청 기반의 내부 TX4 대사·상태 기록 및 지급 트랜잭션별 timeout.
-- **PLANNED:** Step 8-2 고객 요청 경로 연결, Codex 변경 검증 루프.
+- **Step 8-2:** 기존 고객 지급 요청에 TX4 판정을 연결하고 명시적 재거래의 원장 검증을 보강한다.
+- **PLANNED:** Codex 변경 검증 루프.
 - **범위 밖:** Redis/Kafka/Outbox, AWS, 분개·배치 정산 기반 재설계. 추가하려면 사용자 승인 필요.
 
 ## 2. 불변조건
@@ -59,7 +60,7 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 
 **별도 TX1 — FAILED 고객 재거래 선점 (Step 7-4)**
 - 신뢰된 내부 호출자가 확인된 고객번호와 기존 지급 ID, 이전 FAILED UUID를 전달한다. KST [00:00:00, 23:56:00)에만 접수하며 일반 출석체크는 재거래를 시작하지 않는다.
-- 별도 `REQUIRES_NEW / READ_COMMITTED`에서 마스터를 잠근 뒤 고객·FAILED 상태·UUID, 전체 시도 이력과 계좌원장의 부재를 확인한다. 기존 상품·이벤트·고객이 현재 자격을 충족하고, 기존 출금계좌가 이벤트에 연결되며 기존 수취계좌가 본인 소유 ACTIVE 계좌여야 한다.
+- 별도 `REQUIRES_NEW / READ_COMMITTED`에서 마스터를 잠근 뒤 고객·FAILED 상태·UUID, 전체 시도 이력과 계좌원장의 부재를 확인한다. 이전 및 현재 시도 UUID가 다른 마스터나 다른 지급의 이력에 연결돼 있으면 거부한다. 기존 상품·이벤트·고객이 현재 자격을 충족하고, 출금계좌가 이벤트에 연결되며 수취계좌가 본인 소유 ACTIVE 계좌이고 출금계좌와 달라야 한다.
 - 같은 마스터에서 최대 `attempt_no + 1`, 새 UUID, `tran_seq=1`을 발급한다. 기존 거래일·기간키·금액·계좌·생성일과 모든 과거 이력을 보존하며 PROCESSING 마스터와 새 이력을 함께 커밋한다.
 - 커밋 결과가 불명확하면 후보 UUID와 새 시도의 최초 이력을 별도 읽기 트랜잭션으로 확인한다. 일치하면 `EXISTING`, 증거를 확인하지 못하면 `OUTCOME_PENDING`이다. 두 결과 모두 TX2를 시작하지 않는다. 다음 명시적 요청도 잠금 후 현재 UUID와 상태를 검증한다.
 
@@ -111,7 +112,14 @@ Java 21, Spring Boot 4.1.2, Gradle, Spring Data JPA, MySQL 8.4/InnoDB, Flyway, J
 | 그 밖의 잠금·조회 오류 또는 트랜잭션 종료 확인 실패 | OUTCOME_UNKNOWN | 재거래 승인 보류 |
 
 - 지급 관련 독립 트랜잭션 여덟 메서드(TX1 최초·재선점, TX2, TX3, 독립 확인 3개 및 TX4)에 각 60초를 설정한다. Hikari 커넥션 획득 대기는 30,000ms, Connector/J 소켓 읽기 timeout은 180,000ms다. Spring 트랜잭션 기한, 풀 대기, 소켓 읽기와 InnoDB 잠금 대기는 별개이며 정확한 종료 시각이나 실패 확정을 보장하지 않는다.
-- Step 8-2에서 기존 고객 요청 경로와 연결한다. 이전에 검토한 감시 배치 및 별도 운영자 상태 전이는 이 단계의 구현 범위 밖이다.
+
+**고객 지급 요청과 TX4 연계 (Step 8-2)**
+
+- `EventPayoutService.requestCheckIn`은 서버 접수 `Instant`를 한 번 읽어 TX1과 필요한 TX4에 전달한다. `CLAIMED`는 기존 TX2·TX3 흐름을 타고, `OUTCOME_PENDING`과 이번 TX1의 불명확한 커밋을 읽기 조회로 확인한 결과는 그대로 반환한다.
+- 정상 `EXISTING` 조회에서 `PROCESSING`은 현재 시도의 UTC 시작시각 기준 600초 미만이면 조회 당시 상태를 반환하고, 정확히 600초부터 TX4에 전달한다. `COMPLETED`와 `FAILED`는 TX4로 검증하고 `REVIEW_REQUIRED`는 운영 검토 상태를 반환한다. TX4는 잠금 후 현재 시도를 다시 확인한다.
+- `PayoutClaimResult`의 기존 지급 필드는 잠금 전 조회 스냅샷이다. TX4를 호출하면 별도 `reconciliation`에 판정·사유·대상 및 현재 UUID와 확인된 상태가 담긴다. `ATTEMPT_CHANGED`, `PAYOUT_BUSY`, `OUTCOME_UNKNOWN`은 현재 호출을 종료한다.
+- 당일 업무키의 기존 지급은 KST 23:56 이후에도 대사할 수 있다. 전일 지급은 내부 `recheckPayout`에 지급 ID와 대상 UUID를 지정하며, 신규 지급과 명시적 재거래 접수는 기존 KST `[00:00, 23:56)`을 적용한다.
+- 대사 요청에 횟수 카운터를 두지 않는다. NOWAIT와 같은 마스터의 상태·UUID 검증으로 동일 시도의 FAILED 이력을 한 번만 기록한다. `RETRY_ALLOWED` 이후 고객이 별도로 요청하면 재거래 TX1이 자격을 다시 검증하며, 동일 FAILED UUID로 새 시도를 최대 한 번 선점한다. 재요청이 없는 미완료 지급은 요청 기반 대사의 탐지 대상에 포함되지 않는다.
 
 ## 4. 지급상태 전이와 장애 분류
 

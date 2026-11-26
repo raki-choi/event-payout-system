@@ -85,9 +85,7 @@ class PayoutReconciliationTransaction {
         if (UNDER_REVIEW.equals(status)) {
             return result(payout, targetUuid, null, REVIEW_REQUIRED, ALREADY_UNDER_REVIEW);
         }
-        var expiresAt = payout.getProcessingStartedDatetime().toInstant(ZoneOffset.UTC)
-                .plusSeconds(PROCESSING_EXPIRY_SECONDS);
-        if (PROCESSING.equals(status) && receivedAt.isBefore(expiresAt)) {
+        if (PROCESSING.equals(status) && processingWindowOpen(payout.getProcessingStartedDatetime(), receivedAt)) {
             return result(payout, targetUuid, null, STILL_PROCESSING, PROCESSING_WINDOW_OPEN);
         }
 
@@ -135,6 +133,10 @@ class PayoutReconciliationTransaction {
                     "지급 마스터, 상태 이력 또는 계좌 원장을 운영자가 확인해야 합니다.");
         }
         return result(payout, targetUuid, currentAttemptNo, REVIEW_REQUIRED, reason);
+    }
+
+    static boolean processingWindowOpen(LocalDateTime startedAtUtc, Instant receivedAt) {
+        return receivedAt.isBefore(startedAtUtc.toInstant(ZoneOffset.UTC).plusSeconds(PROCESSING_EXPIRY_SECONDS));
     }
 
     private Integer identifyCurrentAttempt(List<EventPayoutHistory> rows,

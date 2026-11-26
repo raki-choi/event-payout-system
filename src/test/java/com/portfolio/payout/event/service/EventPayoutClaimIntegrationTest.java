@@ -205,10 +205,15 @@ class EventPayoutClaimIntegrationTest {
 
         // When. 같은 KST 업무일의 마감 시각으로 옮겨 동일 업무키를 재요청한다.
         receiveAt("2026-11-24T14:56:00Z");
-        assertThat(service.requestCheckIn(customer))
-                .isEqualTo(new PayoutClaimResult(EXISTING, result.payoutId(), result.tranUuid(),
-                        "PROCESSING", result.tranDate(), 75L));
-        // Then. 기존 금액이 반환되고 추첨은 최초 한 번만 실행됐는지 확인한다.
+        var existing = service.requestCheckIn(customer);
+        assertThat(existing.outcome()).isEqualTo(EXISTING);
+        assertThat(existing.payoutId()).isEqualTo(result.payoutId());
+        assertThat(existing.tranUuid()).isEqualTo(result.tranUuid());
+        assertThat(existing.tranDate()).isEqualTo(result.tranDate());
+        assertThat(existing.payoutAmount()).isEqualTo(75L);
+        assertThat(existing.payoutStatus()).isEqualTo("PROCESSING");
+        assertThat(existing.reconciliation().payoutStatus()).isEqualTo("FAILED");
+        // Then. 만료된 기존 시도만 TX4가 종결하고 추첨은 최초 한 번만 실행된다.
         verify(payoutRandom, times(1)).nextLong(MAX_AMOUNT);
         assertNoTransfer();
     }

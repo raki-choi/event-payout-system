@@ -22,29 +22,61 @@ public class EventPayoutService {
     private final PayoutRetryClaimService retryClaims;
     private final PayoutExecutionService execution;
     private final PayoutFailureService failureRecorder;
+    private final PayoutReconciliationService reconciliation;
     private final Clock clock;
     private final long dailyProductId;
 
     EventPayoutService(PayoutClaimService claims, PayoutRetryClaimService retryClaims, PayoutExecutionService execution,
-                       PayoutFailureService failureRecorder, Clock clock,
+                       PayoutFailureService failureRecorder, PayoutReconciliationService reconciliation, Clock clock,
                        @Value("${event-payout.daily-product-id}") long dailyProductId) {
         this.claims = claims;
         this.retryClaims = retryClaims;
         this.execution = execution;
         this.failureRecorder = failureRecorder;
+        this.reconciliation = reconciliation;
         this.clock = clock;
         this.dailyProductId = dailyProductId;
     }
 
-    /** Called by an internal caller supplying a verified customer identity. */
+    /** 신뢰된 내부 호출자의 일일 지급 요청이나 같은 업무키의 기존 지급을 처리한다. */
     @Transactional(propagation = Propagation.NEVER)
     public PayoutClaimResult requestCheckIn(String customerNo) {
         requireCustomerNo(customerNo);
         if (dailyProductId <= 0) {
             throw new IllegalStateException("일일 지급 상품이 설정되지 않았습니다.");
         }
-        var attempt = new PayoutClaimAttempt(customerNo, dailyProductId, clock.instant());
-        return executeClaimed(claimPayout(attempt));
+        Instant receivedAt = clock.instant();
+        var attempt = new PayoutClaimAttempt(customerNo, dailyProductId, receivedAt);
+        PayoutClaimResult claim;
+        try {
+            claim = claims.claim(attempt);
+        } catch (RuntimeException failure) {
+            boolean duplicate = attempt.rolledBackBeforeCommit() && isBusinessKeyConflict(failure);
+            claim = recoverClaim(attempt, failure, duplicate);
+            if (!duplicate) {
+                return claim; // 이번 TX1의 불명확한 커밋은 기존 선점 증거만 확인한다.
+            }
+        }
+        if (claim.outcome() == PayoutClaimResult.Outcome.EXISTING && requiresReconciliation(claim, receivedAt)) {
+            return claim.withReconciliation(reconciliation.reconcile(customerNo, claim.payoutId(), claim.tranUuid(),
+                    receivedAt, claim.attemptNo()));
+        }
+        return executeClaimed(claim);
+    }
+
+    /** 당일 업무키와 무관하게 고객이 지정한 기존 지급 시도를 다시 확인한다. */
+    @Transactional(propagation = Propagation.NEVER)
+    public PayoutReconciliationResult recheckPayout(String customerNo, long payoutId, UUID targetUuid) {
+        return reconciliation.reconcile(customerNo, payoutId, targetUuid, clock.instant(), null);
+    }
+
+    private boolean requiresReconciliation(PayoutClaimResult claim, Instant receivedAt) {
+        return switch (claim.payoutStatus()) {
+            case "COMPLETED", "FAILED" -> true;
+            case "PROCESSING" -> !PayoutReconciliationTransaction.processingWindowOpen(
+                    claim.processingStartedDatetime(), receivedAt);
+            default -> false;
+        };
     }
 
     /** 신뢰된 내부 호출자가 기존 실패 시도를 지정한 고객 재거래 요청을 처리한다. */
@@ -112,19 +144,14 @@ public class EventPayoutService {
         }
     }
 
-    private PayoutClaimResult claimPayout(PayoutClaimAttempt attempt) {
+    private PayoutClaimResult recoverClaim(PayoutClaimAttempt attempt, RuntimeException failure, boolean duplicate) {
+        if (attempt.candidateUuid() == null || (attempt.rolledBackBeforeCommit() && !duplicate)) {
+            throw failure;
+        }
         try {
-            return claims.claim(attempt);
-        } catch (RuntimeException failure) {
-            boolean duplicate = attempt.rolledBackBeforeCommit() && isBusinessKeyConflict(failure);
-            if (attempt.candidateUuid() == null || (attempt.rolledBackBeforeCommit() && !duplicate)) {
-                throw failure;
-            }
-            try {
-                return claims.findRecordedClaim(attempt, duplicate);
-            } catch (DataAccessException | TransactionException unavailable) {
-                return PayoutClaimResult.pending(attempt);
-            }
+            return claims.findRecordedClaim(attempt, duplicate);
+        } catch (DataAccessException | TransactionException unavailable) {
+            return PayoutClaimResult.pending(attempt);
         }
     }
 
