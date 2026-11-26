@@ -96,6 +96,7 @@ class PayoutRetryClaimService {
             expectedAttempt = Math.incrementExact(expectedAttempt);
         }
         if (!payout.getTranUuid().equals(attempts.lastEntry().getValue().getFirst().getTranUuid())
+                || payouts.existsByTranUuidInAndPayoutIdNot(uuids, payout.getPayoutId())
                 || history.existsByTranUuidInAndPayoutIdNot(uuids, payout.getPayoutId())) {
             throw inconsistentHistory();
         }

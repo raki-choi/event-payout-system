@@ -18,6 +18,7 @@
 - `DepositTransferService.transfer(TransferCommand)`는 계좌번호 오름차순으로 잠금한 뒤 두 계좌 잔액을 변경하고 DEBIT/CREDIT 거래이력 2건을 INSERT하여 원자적으로 계좌이체를 수행합니다. `@Transactional(isolation = READ_COMMITTED)`를 사용합니다.
 - PR #2 이후 `DepositTransferRetryService`와 `DepositTransferRetryServiceTest`는 **존재하지 않습니다**. 이를 복원하거나 다른 자동 재시도 래퍼로 대체하지 마세요.
 - Step 8-1 작업의 기준은 PR #9 병합 커밋 `de75145b84633f50d5c409945a0977bbca213f68`입니다. 작업 브랜치는 `step-8-1-reconciliation`입니다.
+- Step 8-2의 기준은 Step 8-1을 병합한 GitHub `main` 커밋 `9468e607ebd4770256218c23565fc78fb4e7c1d7`입니다. 구현 브랜치는 `step-8-2-customer-reconciliation`입니다.
 
 ## 승인된 금융거래 정책 (2026-11-22)
 
@@ -43,12 +44,14 @@
 9. 금융거래 상태 전이는 `ARCHITECTURE.md`에 정의되어 있습니다. COMPLETED는 최종 상태이고, 고객의 FAILED 재거래에는 미지급 확인·새 UUID·증가한 `attempt_no`가 필요합니다. REVIEW_REQUIRED에서 고객 자동 재지급은 금지합니다.
 10. **일일 캐시 TX1:** ACTIVE 고객과 본인 ACTIVE 계좌를 확인하고, 지정 DAILY 상품의 상한 내 균등 추첨으로 금액을 확정합니다. KST [00:00:00, 23:56:00)에 접수하며, 최초 KST 업무일과 양쪽 계좌·금액을 보존합니다. 운영 전에 `EVENT_PAYOUT_DAILY_PRODUCT_ID`와 EVENT_MAIN의 UTC 유효기간 값을 확인하세요. 이 단계의 진입점은 인증된 고객번호를 넘기는 내부 서비스입니다.
 
-## Step 8-1 구현과 Step 8-2 인계
+## Step 8-1 및 Step 8-2 구현
 
 - 고객 요청 기반 TX4는 내부 `PayoutReconciliationService`에 구현했습니다. `REQUIRES_NEW / READ_COMMITTED / timeout=60`에서 지급 ID 기준 `FOR UPDATE NOWAIT`에 성공한 뒤 소유권·UUID, 현재 시도의 600초 경계, 전체 이력과 모든 시도의 계좌원장을 대조합니다.
 - 전체 이력 정상·계좌원장 없음이 확인된 만료 시도는 FAILED로 전환하며, 같은 UUID와 ATTEMPT_NO에 `PAYOUT_PROCESSING_EXPIRED`를 추가합니다. 실행 권한은 동일 마스터 잠금과 상태 검증으로 차단합니다. 이상거래는 안전한 이력 추가가 가능한 경우 `PAYOUT_LEDGER_INCONSISTENT`로 격리합니다.
 - 최초 NOWAIT 조회의 JDBC 3572가 정상 롤백된 뒤 `PAYOUT_BUSY`를 반환합니다. 이후 조회 오류, 다른 잠금 오류, 롤백·커밋 장애는 `OUTCOME_UNKNOWN`입니다. 별도의 대사 요청으로 커밋된 FAILED 상태와 원장 부재를 다시 검증할 수 있습니다.
-- Step 8-2에서 기존 지급 요청 경로와 대사 결과를 연결합니다. 다음 명시적 재거래의 자격, 이전 UUID 및 지급 상태는 기존 TX1이 다시 검증합니다. 고객이 다시 요청하지 않은 미완료 거래는 요청 기반 대사의 탐지 대상에 들어오지 않습니다.
+- `requestCheckIn`은 현재 시도의 UTC 시작시각과 서버 접수시각을 비교합니다. 기존 PROCESSING은 600초 미만이면 조회 스냅샷을 반환하고, 600초 이상과 기존 COMPLETED·FAILED는 TX4로 확인합니다. 기존 REVIEW_REQUIRED와 이번 TX1의 불명확한 커밋 복구 응답은 TX4를 추가 호출하지 않습니다.
+- `PayoutClaimResult.reconciliation()`은 TX4 판정과 근거를 별도로 제공합니다. `requestRetry`는 별도의 고객 요청이며, 잠금 아래 같은 UUID, 기존 시도 전체의 미지급 및 타 마스터·이력과의 UUID 중복을 확인합니다. 동일 FAILED UUID로 새 시도를 한 번만 선점하며 요청 횟수 카운터는 두지 않습니다.
+- 당일 기존 건은 접수 마감 뒤에도 확인할 수 있습니다. 과거 지급은 내부 `recheckPayout`에 기존 지급 ID와 대상 UUID를 지정합니다. 고객이 다시 요청하지 않은 미완료 거래는 요청 기반 대사의 탐지 대상에 들어오지 않습니다.
 
 ### Step 8-1 NOWAIT 적용 전 기준 결과 (2026-11-26 KST)
 
@@ -65,6 +68,12 @@
 - 선행 TX4가 잠금을 유지하는 동안 동일 지급의 9건이 모두 `PAYOUT_BUSY`로 종료됐습니다. 독립 지급 ID, TX2·TX3·재선점 선행 잠금, TX4 선행 종료 후 지연 TX2·TX3 차단, 이전 UUID 격리 및 커밋·롤백 후 재요청을 검증했습니다. 관측된 경합에서는 마스터·HISTORY·계좌원장·잔액을 보존했습니다.
 - 정상 롤백 후 Hikari 활성 커넥션 수가 호출 전 값으로 복귀했고 후속 SQL이 성공했습니다. 실제 ROLLBACK 전송 중 단절은 3572에 이어 08007이 발생해 `OUTCOME_UNKNOWN`으로 반환됐습니다. 실제 1205·1213, 후속 조회의 3572, 조회 실패 및 기존 TCP COMMIT 세 시나리오도 판정 불가로 검증했습니다.
 - NOWAIT는 대상 행 잠금 대기를 다룹니다. 운영 부하, 커넥션 풀 포화, 메타데이터 잠금 상황의 종단 응답시간은 이번 시험 범위에 포함되지 않았습니다.
+
+### Step 8-2 고객 경로 검증 (2026-11-26 KST)
+
+- MySQL 8.4.13에서 Java 컴파일 및 Gradle 전체 회귀 244건을 통과했습니다. 기존 기준 220건 대비 24건을 추가했고 실패와 건너뜀은 각각 0건입니다.
+- 같은 지급의 고객 요청 10건에서 선행 TX4를 잠근 상태로 후속 9건의 `PAYOUT_BUSY` 반환을 확인했습니다. 실제 NOWAIT SQL과 MySQL 3572를 `performance_schema`에서 확인했고, 선행 요청은 같은 UUID의 FAILED 이력을 한 건만 커밋했습니다. 별도 지급 ID는 진행됐고, 동일 FAILED UUID의 명시적 재거래 경합에서는 새 시도를 한 건만 선점했습니다.
+- 고객 경로의 TX1·TX4 COMMIT 요청 전달 전과 서버 성공 응답 유실을 실제 TCP에서 재현했습니다. 별도 DB 연결에서 각 커밋 결과와 계좌원장을 확인했고, 해당 요청에서 자동 재선점·재대사·이체가 실행되지 않았습니다.
 
 ### Step 7·8 추가 검증 — 그룹별 채번 (2026-11-24 승인)
 
