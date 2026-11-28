@@ -653,42 +653,159 @@ class PayoutReconciliationIntegrationTest {
     }
 
     /**
+     * TX2의 COMMIT이 서버에 도달하기 전에 연결을 끊는다.
+     * 지급 호출은 결과를 보류하고, 만료 후에만 TX4가 미지급으로 재요청을 허용한다.
+     */
+    @Test
+    void tx2DisconnectBeforeCommitLeavesPayoutUnpaidUntilReconciliation() throws Exception {
+        var failure = requestPayoutWithCommitFault(MysqlCommitFaultProxy.Mode.BEFORE_COMMIT, null);
+
+        assertThat(failure.getOutcome()).isEqualTo(PayoutExecutionException.Outcome.OUTCOME_UNKNOWN);
+        assertThat(failure.getFailureRecordOutcome())
+                .isEqualTo(PayoutExecutionException.FailureRecordOutcome.NOT_ATTEMPTED);
+        assertFaultedPayoutStatus(failure, "PROCESSING");
+        assertThat(faultedPayoutHistory(failure)).containsExactly("PROCESSING");
+        assertFaultedPayoutUnpaid(failure);
+
+        when(payoutClock.instant()).thenReturn(EXPIRES.plusSeconds(601));
+        var result = customerRequests.recheckPayout(customer, failure.getPayoutId(), failure.getTranUuid());
+        assertThat(result.outcome()).isEqualTo(RETRY_ALLOWED);
+        assertThat(result.reason()).isEqualTo(PROCESSING_EXPIRED);
+        assertThat(result.currentUuid()).isEqualTo(failure.getTranUuid());
+        assertFaultedPayoutStatus(failure, "FAILED");
+        assertThat(faultedPayoutHistory(failure)).containsExactly("PROCESSING", "FAILED");
+        assertFaultedPayoutUnpaid(failure);
+    }
+
+    /**
      * MySQL이 TX2를 커밋한 뒤 성공 응답만 유실시킨다.
-     * 최초 호출은 결과를 보류하고 TX4가 같은 UUID의 완료 증거를 읽어야 한다.
-     * 재이체가 일어나면 잔액, 버전 또는 원장 행 수가 증가한다.
+     * TX4는 같은 UUID의 완료를 확인하고 잔액, 버전, 원장에 추가 변경을 만들지 않는다.
      */
     @Test
     void tx2CommitResponseLossIsReconciledWithoutAnotherTransfer() throws Exception {
-        // Given. 다음 KST 업무일에 새로 선점하고 TX2 완료 이력에서만 TCP 장애를 예약한다.
+        var failure = requestPayoutWithCommitFault(MysqlCommitFaultProxy.Mode.DROP_COMMIT_RESPONSE, null);
+
+        assertThat(failure.getOutcome()).isEqualTo(PayoutExecutionException.Outcome.OUTCOME_UNKNOWN);
+        assertThat(failure.getFailureRecordOutcome())
+                .isEqualTo(PayoutExecutionException.FailureRecordOutcome.NOT_ATTEMPTED);
+        assertFaultedPayoutStatus(failure, "COMPLETED");
+        assertThat(faultedPayoutHistory(failure)).containsExactly("PROCESSING", "COMPLETED");
+        assertCompletedPayment(failure.getTranUuid());
+
+        var result = customerRequests.recheckPayout(customer, failure.getPayoutId(), failure.getTranUuid());
+        assertThat(result.outcome()).isEqualTo(ALREADY_COMPLETED);
+        assertThat(result.currentUuid()).isEqualTo(failure.getTranUuid());
+        assertCompletedPayment(failure.getTranUuid());
+        assertThat(faultedPayoutHistory(failure)).containsExactly("PROCESSING", "COMPLETED");
+        assertThat(observer.queryForList("SELECT version FROM accounts WHERE account_no IN (?, ?)",
+                Long.class, debit, credit)).containsExactly(1L, 1L);
+    }
+
+    /**
+     * 완료 이력 flush 뒤 TX2를 롤백시킨 후, TX3의 COMMIT 요청 또는 성공 응답을 실제 소켓에서 잃는다.
+     * TX2 오류가 보존돼야 하고 TX4는 실제 DB 상태에 따라 실패 확정 유무를 구별해야 한다.
+     */
+    @ParameterizedTest
+    @EnumSource(value = MysqlCommitFaultProxy.Mode.class, names = {"BEFORE_COMMIT", "DROP_COMMIT_RESPONSE"})
+    void tx3CommitFaultPreservesTx2ErrorAndReconcilesUnpaidPayout(MysqlCommitFaultProxy.Mode mode)
+            throws Exception {
+        var original = new IllegalStateException("injected TX2 failure after completion flush");
+        var failure = requestPayoutWithCommitFault(mode, original);
+        boolean failureRecorded = mode == MysqlCommitFaultProxy.Mode.DROP_COMMIT_RESPONSE;
+
+        assertThat(failure.getOutcome()).isEqualTo(PayoutExecutionException.Outcome.ROLLED_BACK);
+        assertThat(failure.getFailureRecordOutcome())
+                .isEqualTo(PayoutExecutionException.FailureRecordOutcome.OUTCOME_UNKNOWN);
+        assertThat(failure.getCause()).isSameAs(original);
+        assertThat(failure.getSuppressed()).hasSize(1);
+        assertFaultedPayoutStatus(failure, failureRecorded ? "FAILED" : "PROCESSING");
+        assertThat(faultedPayoutHistory(failure)).containsExactlyElementsOf(
+                failureRecorded ? List.of("PROCESSING", "FAILED") : List.of("PROCESSING"));
+        assertFaultedPayoutUnpaid(failure);
+        var recordedError = failureRecorded ? faultedPayoutError(failure) : null;
+
+        // 이미 FAILED인 지급은 만료 전에 판정한다. PROCESSING은 만료 이후에 새 실패 이력이 필요하다.
+        when(payoutClock.instant()).thenReturn(failureRecorded ? EXPIRES : EXPIRES.plusSeconds(601));
+        var result = customerRequests.recheckPayout(customer, failure.getPayoutId(), failure.getTranUuid());
+        assertThat(result.outcome()).isEqualTo(RETRY_ALLOWED);
+        assertThat(result.reason()).isEqualTo(failureRecorded ? VERIFIED_FAILED_UNPAID : PROCESSING_EXPIRED);
+        assertThat(result.currentUuid()).isEqualTo(failure.getTranUuid());
+        assertFaultedPayoutStatus(failure, "FAILED");
+        assertThat(faultedPayoutHistory(failure)).containsExactly("PROCESSING", "FAILED");
+        var reconciledError = faultedPayoutError(failure);
+        if (failureRecorded) {
+            assertThat(reconciledError).isEqualTo(recordedError).containsEntry("error_code", "TX2_ROLLED_BACK");
+        } else {
+            assertThat(reconciledError).containsEntry("error_code", "PAYOUT_PROCESSING_EXPIRED");
+        }
+        assertFaultedPayoutUnpaid(failure);
+    }
+
+    private PayoutExecutionException requestPayoutWithCommitFault(MysqlCommitFaultProxy.Mode mode,
+                                                                 IllegalStateException tx2Failure) throws Exception {
+        // 다음 KST 업무일의 신규 TX1은 먼저 커밋된다. 프록시는 지정한 후속 트랜잭션의 세션에만 동작한다.
         when(payoutClock.instant()).thenReturn(EXPIRES);
+        String targetStatus = tx2Failure == null ? "COMPLETED" : "FAILED";
         var fault = new AtomicReference<CompletableFuture<Boolean>>();
+        var targetConnection = new AtomicReference<Long>();
         doAnswer(invocation -> {
             EventPayoutHistory row = invocation.getArgument(0);
             entityManager.persist(row);
             entityManager.flush();
             if ("COMPLETED".equals(row.getTranStatus())) {
-                armCommitFault(MysqlCommitFaultProxy.Mode.DROP_COMMIT_RESPONSE, fault);
+                assertThat(jdbc.queryForList("""
+                        SELECT tran_amount FROM account_entries WHERE tran_uuid = ? ORDER BY tran_amount
+                        """, Long.class, binary(row.getTranUuid()))).containsExactly(-100L, 100L);
+                if (tx2Failure != null) {
+                    throw tx2Failure;
+                }
+            }
+            if (targetStatus.equals(row.getTranStatus())) {
+                assertThat(jdbc.queryForObject("SELECT payout_status FROM events_payouts WHERE payout_id = ?",
+                        String.class, row.getPayoutId())).isEqualTo(targetStatus);
+                targetConnection.set(armCommitFault(mode, fault));
             }
             return row;
         }).when(history).saveAndFlush(any(EventPayoutHistory.class));
 
-        // When. MySQL COMMIT 성공 응답의 유실과 애플리케이션 판정을 각각 확인한다.
         var failure = assertThrows(PayoutExecutionException.class, () -> customerRequests.requestCheckIn(customer));
-        assertThat(failure.getOutcome()).isEqualTo(PayoutExecutionException.Outcome.OUTCOME_UNKNOWN);
-        assertThat(failure.getFailureRecordOutcome()).isEqualTo(PayoutExecutionException.FailureRecordOutcome.NOT_ATTEMPTED);
-        assertThat(fault.get().get(5, TimeUnit.SECONDS)).isTrue();
-        assertCompletedPayment(failure.getTranUuid());
+        assertThat(fault.get()).as("대상 세션의 COMMIT 장애 등록").isNotNull();
+        assertThat(fault.get().get(5, TimeUnit.SECONDS)).isEqualTo(mode == MysqlCommitFaultProxy.Mode.DROP_COMMIT_RESPONSE);
+        // 연결 단절로 MySQL 세션의 롤백과 행 잠금 해제가 끝난 뒤 고객 대사를 한 번만 호출한다.
+        Awaitility.await("장애 대상 MySQL 세션 종료").atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                assertThat(performance.queryForObject("""
+                        SELECT COUNT(*) FROM performance_schema.threads WHERE PROCESSLIST_ID = ?
+                        """, Long.class, targetConnection.get())).isZero());
+        verify(history, times(tx2Failure == null ? 2 : 3)).saveAndFlush(any(EventPayoutHistory.class));
+        return failure;
+    }
 
-        // Then. 실제 고객 대사에서 완료를 확인하고 같은 UUID의 원장과 계좌 버전을 재확인한다.
-        var result = customerRequests.recheckPayout(customer, failure.getPayoutId(), failure.getTranUuid());
-        assertThat(result.outcome()).isEqualTo(ALREADY_COMPLETED);
-        assertThat(result.currentUuid()).isEqualTo(failure.getTranUuid());
-        assertCompletedPayment(failure.getTranUuid());
-        assertThat(observer.queryForList("""
-                SELECT tran_status FROM events_payouts_history WHERE payout_id = ? ORDER BY tran_seq
-                """, String.class, failure.getPayoutId())).containsExactly("PROCESSING", "COMPLETED");
+    private void assertFaultedPayoutStatus(PayoutExecutionException failure, String expectedStatus) {
+        assertThat(observer.queryForObject("""
+                SELECT payout_status FROM events_payouts WHERE payout_id = ? AND tran_uuid = ?
+                """, String.class, failure.getPayoutId(), binary(failure.getTranUuid()))).isEqualTo(expectedStatus);
+    }
+
+    private List<String> faultedPayoutHistory(PayoutExecutionException failure) {
+        return observer.queryForList("""
+                SELECT tran_status FROM events_payouts_history
+                WHERE payout_id = ? AND tran_uuid = ? ORDER BY tran_seq
+                """, String.class, failure.getPayoutId(), binary(failure.getTranUuid()));
+    }
+
+    private Map<String, Object> faultedPayoutError(PayoutExecutionException failure) {
+        return observer.queryForMap("""
+                SELECT payout_history_id, error_code, error_message, created_datetime, updated_datetime
+                FROM events_payouts_history WHERE payout_id = ? AND tran_uuid = ? AND tran_seq = 2
+                """, failure.getPayoutId(), binary(failure.getTranUuid()));
+    }
+
+    private void assertFaultedPayoutUnpaid(PayoutExecutionException failure) {
+        assertNoPayment();
+        assertThat(observer.queryForObject("SELECT COUNT(*) FROM account_entries WHERE tran_uuid = ?",
+                Long.class, binary(failure.getTranUuid()))).isZero();
         assertThat(observer.queryForList("SELECT version FROM accounts WHERE account_no IN (?, ?)",
-                Long.class, debit, credit)).containsExactly(1L, 1L);
+                Long.class, debit, credit)).containsExactly(0L, 0L);
     }
 
     /**
@@ -1512,7 +1629,7 @@ class PayoutReconciliationIntegrationTest {
         return reconcile(receivedAt, uuid, null);
     }
 
-    private void armCommitFault(MysqlCommitFaultProxy.Mode mode, AtomicReference<CompletableFuture<Boolean>> fault) {
+    private long armCommitFault(MysqlCommitFaultProxy.Mode mode, AtomicReference<CompletableFuture<Boolean>> fault) {
         long connectionId = jdbc.queryForObject("SELECT CONNECTION_ID()", Long.class);
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
@@ -1526,6 +1643,7 @@ class PayoutReconciliationIntegrationTest {
                 fault.set(proxy.arm(connectionId, mode));
             }
         });
+        return connectionId;
     }
 
     private void setProcessingStart(Instant startedAt) {
