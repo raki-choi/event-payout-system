@@ -1,21 +1,28 @@
 
 package com.portfolio.payout.deposit.service;
 
+import com.portfolio.payout.deposit.repository.AccountRepository;
 import com.portfolio.payout.testsupport.CommittedFixtures;
 import com.portfolio.payout.testsupport.IsolatedMysqlTest;
+import com.portfolio.payout.testsupport.TestMysql;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.UnexpectedRollbackException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.Date;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -42,6 +49,12 @@ class DepositTransferServiceIntegrationTest {
 
     @Autowired
     private PlatformTransactionManager transactionManager;
+
+    @Autowired
+    private AccountRepository accounts;
+
+    @Autowired
+    private TestMysql testMysql;
 
     private String customerNo;
     private String fromAccountNo;
@@ -153,6 +166,194 @@ class DepositTransferServiceIntegrationTest {
     }
 
     /**
+     * 상위 TX가 출금 또는 수취계좌를 선조회한 뒤 독립 TX가 같은 계좌를 갱신하면
+     * 오래된 잔액으로 이체하지 않는다. 호출자가 낙관적 잠금 예외를 잡아도 상위 TX가 롤백되어야 한다.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void rejectsStaleDebitOrCreditInParticipatingTransaction(boolean staleDebit) {
+        String a = addAccount("-A", 100);
+        String b = addAccount("-B", 100);
+        String c = addAccount("-C", 100);
+        UUID committed = UUID.randomUUID();
+        UUID rejected = UUID.randomUUID();
+        UUID staged = UUID.randomUUID();
+        var direct = testMysql.directJdbc();
+
+        assertThatThrownBy(() -> readCommittedTransaction().executeWithoutResult(status -> {
+            assertThat(jdbcTemplate.queryForObject("SELECT @@session.transaction_isolation", String.class))
+                    .isEqualTo("READ-COMMITTED");
+            assertThat(accounts.findById(staleDebit ? a : b).orElseThrow().getBalance()).isEqualTo(100L);
+            transferService.transfer(command(staged, 5));
+            assertThat(entryAmounts(jdbcTemplate, staged)).containsExactly(-5L, 5L);
+
+            independentTransaction().executeWithoutResult(inner ->
+                    transferService.transfer(new TransferCommand(a, b, 10, committed, TRAN_DATE)));
+            assertThat(direct.queryForList(
+                    "SELECT balance FROM accounts WHERE account_no IN (?, ?) ORDER BY account_no", Long.class, a, b))
+                    .containsExactly(90L, 110L);
+
+            assertThatThrownBy(() -> transferService.transfer(new TransferCommand(
+                    staleDebit ? a : c, staleDebit ? c : b, 20, rejected, TRAN_DATE)))
+                    .isInstanceOf(OptimisticLockingFailureException.class)
+                    .hasStackTraceContaining("findByAccountNoForUpdate");
+            assertThat(status.isRollbackOnly()).isTrue();
+        })).isInstanceOf(UnexpectedRollbackException.class);
+
+        assertThat(direct.queryForList("""
+                SELECT balance FROM accounts WHERE account_no IN (?, ?, ?) ORDER BY account_no
+                """, Long.class, a, b, c)).containsExactly(90L, 110L, 100L);
+        assertThat(direct.queryForList("""
+                SELECT version FROM accounts WHERE account_no IN (?, ?, ?) ORDER BY account_no
+                """, Long.class, a, b, c)).containsExactly(1L, 1L, 0L);
+        assertThat(entryAmounts(direct, committed)).containsExactly(-10L, 10L);
+        assertThat(entryAmounts(direct, rejected)).isEmpty();
+        assertThat(entryAmounts(direct, staged)).isEmpty();
+        assertThat(accountVersion(direct, fromAccountNo)).isZero();
+        assertThat(accountVersion(direct, toAccountNo)).isZero();
+        assertThat(balanceOf(fromAccountNo)).isEqualTo(100_000);
+        assertThat(balanceOf(toAccountNo)).isEqualTo(50_000);
+    }
+
+    /**
+     * 직접 SQL로 상태를 변경할 때도 기대 버전이 일치해야 한다.
+     * 상태 변경 전에 읽은 ACTIVE 객체와 오래된 SQL 갱신으로 자금이 이동할 수 없어야 한다.
+     */
+    @Test
+    void rejectsStaleActiveStateAfterVersionedSqlUpdate() {
+        var direct = testMysql.directJdbc();
+        UUID rejected = UUID.randomUUID();
+        assertThatThrownBy(() -> readCommittedTransaction().executeWithoutResult(status -> {
+            assertThat(accounts.findById(fromAccountNo).orElseThrow().getStatus()).isEqualTo("ACTIVE");
+            long expectedVersion = accountVersion(direct, fromAccountNo);
+            assertThat(direct.update("""
+                    UPDATE accounts SET status = 'SUSPENDED', version = version + 1
+                    WHERE account_no = ? AND version = ?
+                    """, fromAccountNo, expectedVersion)).isOne();
+            assertThat(direct.update("""
+                    UPDATE accounts SET status = 'ACTIVE', version = version + 1
+                    WHERE account_no = ? AND version = ?
+                    """, fromAccountNo, expectedVersion)).isZero();
+
+            transferService.transfer(command(rejected, 100));
+        })).isInstanceOf(OptimisticLockingFailureException.class);
+        assertThat(direct.queryForMap("SELECT status, version, balance FROM accounts WHERE account_no = ?", fromAccountNo))
+                .containsEntry("status", "SUSPENDED").containsEntry("version", 1L).containsEntry("balance", 100_000L);
+        assertThat(accountVersion(direct, toAccountNo)).isZero();
+        assertThat(balanceOf(toAccountNo)).isEqualTo(50_000L);
+        assertThat(entryAmounts(direct, rejected)).isEmpty();
+    }
+
+    /**
+     * 잠금 조회 전 이미 변경한 오래된 관리 객체가 자동 flush되는 상황을 구성한다.
+     * 자동 flush가 실패하면 독립 TX의 이체와 버전만 남고 상위 TX의 변경은 모두 철회돼야 한다.
+     */
+    @Test
+    void rejectsDirtyStaleAccountWhenLockQueryAutoFlushes() {
+        var direct = testMysql.directJdbc();
+        String third = addAccount("-C", 100);
+        UUID committed = UUID.randomUUID();
+        UUID rejected = UUID.randomUUID();
+
+        assertThatThrownBy(() -> readCommittedTransaction().executeWithoutResult(status -> {
+            var stale = accounts.findById(fromAccountNo).orElseThrow();
+            stale.withdraw(20, LocalDateTime.of(2026, 11, 17, 0, 0));
+            independentTransaction().executeWithoutResult(inner ->
+                    transferService.transfer(command(committed, 10)));
+            transferService.transfer(new TransferCommand(fromAccountNo, third, 30, rejected, TRAN_DATE));
+        })).isInstanceOf(OptimisticLockingFailureException.class)
+                .hasStackTraceContaining("autoFlushIfRequired");
+
+        assertThat(balanceOf(fromAccountNo)).isEqualTo(99_990);
+        assertThat(balanceOf(toAccountNo)).isEqualTo(50_010);
+        assertThat(balanceOf(third)).isEqualTo(100);
+        assertThat(accountVersion(direct, fromAccountNo)).isOne();
+        assertThat(accountVersion(direct, toAccountNo)).isOne();
+        assertThat(accountVersion(direct, third)).isZero();
+        assertThat(entryAmounts(direct, committed)).containsExactly(-10L, 10L);
+        assertThat(entryAmounts(direct, rejected)).isEmpty();
+    }
+
+    /**
+     * 같은 상위 TX에서 연속 이체하면 이전 flush의 버전과 잔액을 사용해야 한다.
+     * 독립 연결은 상위 커밋 전까지 기존 값만 보고, 커밋 후 두 원장 쌍을 함께 읽는다.
+     */
+    @Test
+    void preservesBothTransfersAcrossFlushesInOneTransaction() {
+        var direct = testMysql.directJdbc();
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+
+        readCommittedTransaction().executeWithoutResult(status -> {
+            transferService.transfer(command(first, 10));
+            assertThat(accountVersion(jdbcTemplate, fromAccountNo)).isOne();
+            transferService.transfer(command(second, 20));
+            assertThat(accountVersion(jdbcTemplate, fromAccountNo)).isEqualTo(2);
+            assertThat(direct.queryForObject("SELECT balance FROM accounts WHERE account_no = ?", Long.class,
+                    fromAccountNo)).isEqualTo(100_000);
+            assertThat(entryAmounts(direct, first)).isEmpty();
+        });
+
+        assertThat(balanceOf(fromAccountNo)).isEqualTo(99_970);
+        assertThat(balanceOf(toAccountNo)).isEqualTo(50_030);
+        assertThat(accountVersion(direct, fromAccountNo)).isEqualTo(2);
+        assertThat(accountVersion(direct, toAccountNo)).isEqualTo(2);
+        assertThat(entryAmounts(direct, first)).containsExactly(-10L, 10L);
+        assertThat(entryAmounts(direct, second)).containsExactly(-20L, 20L);
+    }
+
+    /**
+     * REQUIRED 이체가 flush된 뒤 상위 TX를 명시적으로 롤백한다.
+     * 잔액, 원장, 버전 모두 같은 물리 TX에서 원복되어야 한다.
+     */
+    @Test
+    void rollsBackBalancesEntriesAndVersionsWithCaller() {
+        var direct = testMysql.directJdbc();
+        UUID uuid = UUID.randomUUID();
+        readCommittedTransaction().executeWithoutResult(status -> {
+            transferService.transfer(command(uuid, 10));
+            assertThat(accountVersion(jdbcTemplate, fromAccountNo)).isOne();
+            assertThat(accountVersion(jdbcTemplate, toAccountNo)).isOne();
+            assertThat(entryAmounts(jdbcTemplate, uuid)).containsExactly(-10L, 10L);
+            status.setRollbackOnly();
+        });
+
+        assertThat(accountVersion(direct, fromAccountNo)).isZero();
+        assertThat(accountVersion(direct, toAccountNo)).isZero();
+        assertThat(balanceOf(fromAccountNo)).isEqualTo(100_000);
+        assertThat(balanceOf(toAccountNo)).isEqualTo(50_000);
+        assertThat(entryAmounts(direct, uuid)).isEmpty();
+    }
+
+    private String addAccount(String suffix, long balance) {
+        String accountNo = fromAccountNo + suffix;
+        insertAccount(accountNo, balance);
+        return accountNo;
+    }
+
+    private TransactionTemplate readCommittedTransaction() {
+        var transaction = new TransactionTemplate(transactionManager);
+        transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        return transaction;
+    }
+
+    private TransactionTemplate independentTransaction() {
+        var transaction = readCommittedTransaction();
+        transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        return transaction;
+    }
+
+    private long accountVersion(JdbcTemplate connection, String accountNo) {
+        return connection.queryForObject("SELECT version FROM accounts WHERE account_no = ?", Long.class, accountNo);
+    }
+
+    private List<Long> entryAmounts(JdbcTemplate connection, UUID uuid) {
+        return connection.queryForList("""
+                SELECT tran_amount FROM account_entries WHERE tran_uuid = UUID_TO_BIN(?) ORDER BY tran_amount
+                """, Long.class, uuid.toString());
+    }
+
+    /**
      * <p><strong>목적</strong> 정상 이체의 잔액과 같은 UUID의 원장 행 두 건을 서비스 호출 종료 후 조회한다.</p>
      * <p><strong>검증 배경</strong> 거래 요청의 금액 변화와 대사에 쓰이는 원장 식별자를 함께 확인해야 한다.</p>
      * <p><strong>사전 조건</strong> 잔액 100,000원과 50,000원의 두 계좌 사이에 새 UUID로 10,000원을 보낸다.</p>
@@ -230,7 +431,7 @@ class DepositTransferServiceIntegrationTest {
 
         jdbcTemplate.update("""
             UPDATE accounts
-            SET status = 'SUSPENDED'
+            SET status = 'SUSPENDED', version = version + 1
             WHERE account_no = ?
             """, toAccountNo);
 

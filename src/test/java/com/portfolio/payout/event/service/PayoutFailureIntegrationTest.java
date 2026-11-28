@@ -794,7 +794,7 @@ class PayoutFailureIntegrationTest {
                 case "PAUSED_EVENT" -> jdbc.update(
                         "UPDATE event_main SET event_status = 'PAUSED' WHERE event_id = ?", eventId);
                 case "CREDIT_ACCOUNT" -> jdbc.update(
-                        "UPDATE accounts SET status = 'INACTIVE' WHERE account_no = ?", credit);
+                        "UPDATE accounts SET status = 'INACTIVE', version = version + 1 WHERE account_no = ?", credit);
                 case "EVENT_ACCOUNT" -> jdbc.update(
                         "UPDATE event_main SET event_account = ? WHERE event_id = ?", credit, eventId);
                 default -> throw new AssertionError(defect);
@@ -1179,7 +1179,7 @@ class PayoutFailureIntegrationTest {
             try (var worker = Executors.newSingleThreadExecutor()) {
                 var competitor = worker.submit(() -> new TransactionTemplate(transactions).executeWithoutResult(status -> {
                     if (deadlock) {
-                        jdbc.update("UPDATE accounts SET balance = balance + 1 WHERE account_no LIKE ?", guard + "-%");
+                        jdbc.update("UPDATE accounts SET balance = balance + 1, version = version + 1 WHERE account_no LIKE ?", guard + "-%");
                     }
                     lockAccount(guard);
                     locked.countDown();

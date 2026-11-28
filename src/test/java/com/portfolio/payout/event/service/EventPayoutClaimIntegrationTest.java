@@ -290,7 +290,7 @@ class EventPayoutClaimIntegrationTest {
             case "INACTIVE_CUSTOMER" ->
                     jdbc.update("UPDATE customers SET status = 'SUSPENDED' WHERE customer_no = ?", customer);
             case "NO_ACTIVE_ACCOUNT" ->
-                    jdbc.update("UPDATE accounts SET status = 'INACTIVE' WHERE customer_no = ?", customer);
+                    jdbc.update("UPDATE accounts SET status = 'INACTIVE', version = version + 1 WHERE customer_no = ?", customer);
             case "PAUSED_EVENT" ->
                     jdbc.update("UPDATE event_main SET event_status = 'PAUSED' WHERE event_id = ?", eventId);
             case "INACTIVE_PRODUCT" ->
