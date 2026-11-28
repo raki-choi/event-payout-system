@@ -86,6 +86,10 @@ V8의 `accounts.version`을 Hibernate가 관리한다. 일반 이체와 지급 T
 
 V9의 복합 UNIQUE는 일반 이체와 지급 TX2가 공유하는 계좌원장에 적용한다. 적용 전 진단과 쓰기 중단 절차는 [DATABASE.md](DATABASE.md#계좌원장-uuid와-v9-적용)를 참조한다. 동일 UUID 경쟁과 롤백은 일반 이체 통합 테스트에서 확인하고, 지급 TX2가 일반 이체에 패한 경우에는 TX3 실패 확정 거부와 TX4 검토 격리를 확인한다.
 
+## Phase 4 TX2·TX3 TCP 장애 회귀
+
+`PayoutReconciliationIntegrationTest`는 격리 MySQL의 실제 연결에 COMMIT 전달 전 단절과 COMMIT 성공 응답 유실을 각각 주입한다. 독립 JDBC로 지급 상태, 이력, 원장, 잔액·버전을 확인한 뒤 TX4를 한 번 호출해 대사 결과를 검증한다. TX3 시험은 완료 이력 flush 이후 예외로 TX2를 롤백시키고, TX3 단계에서 실제 TCP 장애를 주입한다.
+
 ## 승인된 금융거래 정책 (2026-11-22)
 
 - **금융거래 1회 실행:** MySQL 데드락이 확인되어도 TX2, 내부 이체 또는 동일 UUID를 **자동 재시도하지 않습니다**.
