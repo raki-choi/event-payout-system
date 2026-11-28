@@ -571,7 +571,7 @@ class PayoutReconciliationIntegrationTest {
             }
             case "DEBIT" -> insertEntry(uuid, debit, funder, "DEBIT", -100L, BUSINESS_DATE, 1);
             case "SAME_ACCOUNT" -> {
-                observer.update("UPDATE accounts SET customer_no = ? WHERE account_no = ?", customer, debit);
+                observer.update("UPDATE accounts SET customer_no = ?, version = version + 1 WHERE account_no = ?", customer, debit);
                 observer.update("""
                         UPDATE events_payouts SET credit_account_no = debit_account_no WHERE payout_id = ?
                         """, payoutId);
@@ -650,6 +650,45 @@ class PayoutReconciliationIntegrationTest {
                 """, String.class, binary(response.tranUuid())))
                 .containsExactlyElementsOf(committed ? List.of("PROCESSING") : List.of());
         assertNoPayment();
+    }
+
+    /**
+     * MySQL이 TX2를 커밋한 뒤 성공 응답만 유실시킨다.
+     * 최초 호출은 결과를 보류하고 TX4가 같은 UUID의 완료 증거를 읽어야 한다.
+     * 재이체가 일어나면 잔액, 버전 또는 원장 행 수가 증가한다.
+     */
+    @Test
+    void tx2CommitResponseLossIsReconciledWithoutAnotherTransfer() throws Exception {
+        // Given. 다음 KST 업무일에 새로 선점하고 TX2 완료 이력에서만 TCP 장애를 예약한다.
+        when(payoutClock.instant()).thenReturn(EXPIRES);
+        var fault = new AtomicReference<CompletableFuture<Boolean>>();
+        doAnswer(invocation -> {
+            EventPayoutHistory row = invocation.getArgument(0);
+            entityManager.persist(row);
+            entityManager.flush();
+            if ("COMPLETED".equals(row.getTranStatus())) {
+                armCommitFault(MysqlCommitFaultProxy.Mode.DROP_COMMIT_RESPONSE, fault);
+            }
+            return row;
+        }).when(history).saveAndFlush(any(EventPayoutHistory.class));
+
+        // When. MySQL COMMIT 성공 응답의 유실과 애플리케이션 판정을 각각 확인한다.
+        var failure = assertThrows(PayoutExecutionException.class, () -> customerRequests.requestCheckIn(customer));
+        assertThat(failure.getOutcome()).isEqualTo(PayoutExecutionException.Outcome.OUTCOME_UNKNOWN);
+        assertThat(failure.getFailureRecordOutcome()).isEqualTo(PayoutExecutionException.FailureRecordOutcome.NOT_ATTEMPTED);
+        assertThat(fault.get().get(5, TimeUnit.SECONDS)).isTrue();
+        assertCompletedPayment(failure.getTranUuid());
+
+        // Then. 실제 고객 대사에서 완료를 확인하고 같은 UUID의 원장과 계좌 버전을 재확인한다.
+        var result = customerRequests.recheckPayout(customer, failure.getPayoutId(), failure.getTranUuid());
+        assertThat(result.outcome()).isEqualTo(ALREADY_COMPLETED);
+        assertThat(result.currentUuid()).isEqualTo(failure.getTranUuid());
+        assertCompletedPayment(failure.getTranUuid());
+        assertThat(observer.queryForList("""
+                SELECT tran_status FROM events_payouts_history WHERE payout_id = ? ORDER BY tran_seq
+                """, String.class, failure.getPayoutId())).containsExactly("PROCESSING", "COMPLETED");
+        assertThat(observer.queryForList("SELECT version FROM accounts WHERE account_no IN (?, ?)",
+                Long.class, debit, credit)).containsExactly(1L, 1L);
     }
 
     /**
@@ -1293,7 +1332,7 @@ class PayoutReconciliationIntegrationTest {
 
         try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
             var holder = threads.submit(() -> observerTransaction().executeWithoutResult(status -> {
-                observer.update("UPDATE accounts SET balance = balance + 1 WHERE account_no IN (?, ?)", debit, credit);
+                observer.update("UPDATE accounts SET balance = balance + 1, version = version + 1 WHERE account_no IN (?, ?)", debit, credit);
                 accountLocked.countDown();
                 await(tx4OwnsMaster);
                 lockMaster(payoutId);

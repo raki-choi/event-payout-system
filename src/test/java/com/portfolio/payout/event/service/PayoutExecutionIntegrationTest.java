@@ -31,6 +31,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.security.SecureRandom;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
@@ -240,6 +241,35 @@ class PayoutExecutionIntegrationTest {
     }
 
     /**
+     * TX2가 계좌·원장을 flush한 후 완료 이력의 실제 MySQL UNIQUE 오류를 일으킨다.
+     * 앞선 이체의 잔액과 버전까지 롤백되어야 하며 TX3의 실패 이력만 별도로 남아야 한다.
+     */
+    @Test
+    void duplicateCompletionHistoryInsertRollsBackTransferAndVersions() {
+        doAnswer(invocation -> {
+            EventPayoutHistory entry = invocation.getArgument(0);
+            if ("COMPLETED".equals(entry.getTranStatus())) {
+                assertThat(accountVersion(jdbc, debit)).isOne();
+                assertThat(accountVersion(jdbc, credit)).isOne();
+                assertEntries(jdbc, entry.getTranUuid(), credit);
+                insertHistory(entry.getPayoutId(), entry.getAttemptNo(), entry.getTranSeq(), "COMPLETED");
+            }
+            entityManager.persist(entry);
+            entityManager.flush();
+            return entry;
+        }).when(histories).saveAndFlush(any(EventPayoutHistory.class));
+
+        var error = assertThrows(PayoutExecutionException.class, () -> service.requestCheckIn(customer));
+
+        assertThat(error).rootCause().isInstanceOfSatisfying(SQLException.class,
+                sql -> assertThat(sql.getErrorCode()).isEqualTo(1062));
+        assertFailedAfterRollback(error, OTHER, "TX2_ROLLED_BACK");
+        assertThat(accountVersion(observer, debit)).isZero();
+        assertThat(accountVersion(observer, credit)).isZero();
+        verify(transfers, times(1)).transfer(any());
+    }
+
+    /**
      * <p><strong>목적</strong> 잠금 하의 상태·UUID 검증이 중복 실행과 다른 UUID의 실행을 거부하는지 확인한다.</p>
      * <p><strong>검증 배경</strong> 같은 진행 건을 둘 이상 실행하거나 다른 지급 시도로 처리하면 중복 송금될 수 있다.</p>
      * <p><strong>사전 조건</strong> 독립 TX1로 선점한 뒤 다른 UUID를 전달하고, 원래 UUID로 정상 실행한다.</p>
@@ -439,9 +469,9 @@ class PayoutExecutionIntegrationTest {
         var claim = claimOnly(customer);
         long expectedDebit = inactive ? 10000 : AMOUNT - 1;
         if (inactive) {
-            jdbc.update("UPDATE accounts SET status = 'SUSPENDED' WHERE account_no = ?", credit);
+            jdbc.update("UPDATE accounts SET status = 'SUSPENDED', version = version + 1 WHERE account_no = ?", credit);
         } else {
-            jdbc.update("UPDATE accounts SET balance = ? WHERE account_no = ?", expectedDebit, debit);
+            jdbc.update("UPDATE accounts SET balance = ?, version = version + 1 WHERE account_no = ?", expectedDebit, debit);
         }
 
         // When. 최초 선점 결과로 TX2를 실행한다.
@@ -491,6 +521,9 @@ class PayoutExecutionIntegrationTest {
         assertThat(balance(observer, debit)).isEqualTo(9800);
         assertThat(balance(observer, credit)).isEqualTo(600);
         assertThat(balance(observer, otherCredit)).isEqualTo(600);
+        assertThat(accountVersion(observer, debit)).isEqualTo(2);
+        assertThat(accountVersion(observer, credit)).isOne();
+        assertThat(accountVersion(observer, otherCredit)).isOne();
         assertThat(observer.queryForList("""
                 SELECT tran_seq FROM account_entries WHERE account_no = ? AND tran_date = ? ORDER BY tran_seq
                 """, Integer.class, debit, BUSINESS_DATE)).containsExactly(1, 2);
@@ -569,7 +602,7 @@ class PayoutExecutionIntegrationTest {
 
         try (var worker = Executors.newSingleThreadExecutor()) {
             var competitor = worker.submit(() -> transaction().executeWithoutResult(status -> {
-                jdbc.update("UPDATE accounts SET balance = balance + 1 WHERE account_no LIKE ?", guard + "-%");
+                jdbc.update("UPDATE accounts SET balance = balance + 1, version = version + 1 WHERE account_no LIKE ?", guard + "-%");
                 lockAccount(guard);
                 otherLocked.countDown();
                 await(tx2Flushed);
@@ -744,6 +777,10 @@ class PayoutExecutionIntegrationTest {
                         "business_date", BUSINESS_DATE.toString()),
                 Map.of("tran_seq", 2L, "tran_status", "COMPLETED", "attempt_no", 1L,
                         "business_date", BUSINESS_DATE.toString()));
+    }
+
+    private long accountVersion(JdbcTemplate connection, String accountNo) {
+        return connection.queryForObject("SELECT version FROM accounts WHERE account_no = ?", Long.class, accountNo);
     }
 
     long balance(JdbcTemplate connection, String account) {

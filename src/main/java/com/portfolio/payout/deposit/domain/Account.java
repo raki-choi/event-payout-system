@@ -30,6 +30,10 @@ public class Account {
     @Column(name = "balance", nullable = false)
     private Long balance;
 
+    @Version
+    @Column(name = "version", nullable = false)
+    private Long version;
+
     @Column(name = "created_datetime", nullable = false)
     private LocalDateTime createdDatetime;
 
