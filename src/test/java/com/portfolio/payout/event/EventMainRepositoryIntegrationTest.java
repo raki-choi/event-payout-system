@@ -1,6 +1,7 @@
 
 package com.portfolio.payout.event;
 
+import com.portfolio.payout.testsupport.IsolatedMysqlTest;
 import com.portfolio.payout.event.domain.EventMain;
 import com.portfolio.payout.event.repository.EventMainRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -18,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * 이벤트 마스터의 PK, 운영 조건, 지급계좌 조회 경로를 실제 MySQL 테스트 트랜잭션에서 확인한다.
  */
+@IsolatedMysqlTest
 @SpringBootTest
 @Transactional
 class EventMainRepositoryIntegrationTest {

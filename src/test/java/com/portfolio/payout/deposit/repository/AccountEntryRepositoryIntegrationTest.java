@@ -1,6 +1,7 @@
 
 package com.portfolio.payout.deposit.repository;
 
+import com.portfolio.payout.testsupport.IsolatedMysqlTest;
 import com.portfolio.payout.deposit.domain.Account;
 import com.portfolio.payout.deposit.domain.AccountEntry;
 import jakarta.persistence.EntityManager;
@@ -17,7 +18,6 @@ import org.springframework.data.domain.Slice;
 import org.springframework.data.domain.Sort;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.test.context.ActiveProfiles;
 
 import java.sql.Date;
 import java.time.LocalDate;
@@ -33,11 +33,11 @@ import static org.assertj.core.api.Assertions.*;
  * MySQL 계좌원장에서 UUID 매핑, 조회 범위, 계좌·업무일자별 순번과 제약을 검증한다. 저장 후 flush는 테스트 트랜잭션 안에서 SQL을 실행하며 외부
  * 트랜잭션의 COMMIT을 확인하지 않는다.
  */
+@IsolatedMysqlTest
 @DataJpaTest
 @AutoConfigureTestDatabase(
         replace = AutoConfigureTestDatabase.Replace.NONE
 )
-@ActiveProfiles("local")
 class AccountEntryRepositoryIntegrationTest {
 
     private static final LocalDate TRAN_DATE =

@@ -1,5 +1,8 @@
 package com.portfolio.payout.event.service;
 
+import com.portfolio.payout.testsupport.CommittedFixtures;
+import com.portfolio.payout.testsupport.IsolatedMysqlTest;
+import com.portfolio.payout.testsupport.TestMysql;
 import com.portfolio.payout.event.domain.EventPayoutHistory;
 import com.portfolio.payout.event.repository.EventPayoutHistoryRepository;
 import jakarta.persistence.EntityManager;
@@ -8,17 +11,17 @@ import org.hibernate.exception.ConstraintViolationException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
@@ -36,6 +39,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -64,6 +68,8 @@ import static org.mockito.Mockito.when;
  * Step 7-1 TX1을 MySQL에서 검증한다. 시간과 난수 입력 또는 장애 지점은 Mock과 Spy로 제어하며, 마스터·이력의 커밋과 롤백은 트랜잭션 외부의
  * 독립 DB 연결에서 확인한다. 실행 서비스를 Mock으로 대체해 실제 이체 없이 TX1의 응답과 원장을 확인한다.
  */
+@IsolatedMysqlTest
+@Execution(ExecutionMode.SAME_THREAD)
 @SpringBootTest(properties = "event-payout.daily-product-id=700001")
 class EventPayoutClaimIntegrationTest {
 
@@ -81,9 +87,6 @@ class EventPayoutClaimIntegrationTest {
     @MockitoBean PayoutExecutionService payoutExecution;
     @MockitoSpyBean EventPayoutHistoryRepository histories;
 
-    @Value("${spring.datasource.url}") String jdbcUrl;
-    @Value("${spring.datasource.username}") String username;
-    @Value("${spring.datasource.password}") String password;
 
     JdbcTemplate observer;
     String customer;
@@ -94,58 +97,61 @@ class EventPayoutClaimIntegrationTest {
     String inactive;
     long eventId;
 
+    @Autowired TestMysql testMysql;
+    private CommittedFixtures fixtures;
+
     @BeforeEach
     void setUp() {
         when(payoutExecution.execute(any(), any())).thenAnswer(invocation -> invocation.getArgument(0));
-        observer = new JdbcTemplate(new DriverManagerDataSource(jdbcUrl, username, password));
-        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        observer = testMysql.directJdbc();
+        String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         customer = "TC" + suffix;
         funder = "TF" + suffix;
         debit = "D-" + suffix;
         first = "A10-" + suffix;
         second = "A2-" + suffix;
         inactive = "A00-" + suffix;
-        insertCustomer(customer);
-        insertCustomer(funder);
-        insertAccount(debit, funder, "ACTIVE", 10000);
-        insertAccount(second, customer, "ACTIVE", 500);
-        insertAccount(inactive, customer, "INACTIVE", 500);
-        insertAccount(first, customer, "ACTIVE", 500);
-        insertAccount("A0-" + suffix, funder, "ACTIVE", 500);
+        fixtures = new CommittedFixtures(jdbc);
+        fixtures.create(() -> {
+            insertCustomer(customer);
+            insertCustomer(funder);
+            insertAccount(debit, funder, "ACTIVE", 10000);
+            insertAccount(second, customer, "ACTIVE", 500);
+            insertAccount(inactive, customer, "INACTIVE", 500);
+            insertAccount(first, customer, "ACTIVE", 500);
+            insertAccount("A0-" + suffix, funder, "ACTIVE", 500);
 
-        var key = new GeneratedKeyHolder();
-        jdbc.update(connection -> {
-            var statement = connection.prepareStatement("""
-                    INSERT INTO event_main (
-                        event_dept_code, event_type, event_year, event_name, event_status,
-                        event_start_datetime, event_end_datetime, event_account,
-                        event_amount, created_datetime, updated_datetime
-                    ) VALUES ('TEST', 'CASH', 2026, '일일 캐시 지급 이벤트', 'ACTIVE',
-                        '2026-11-01 00:00:00', '2026-12-31 14:59:00', ?, 0,
-                        UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
-                    """, Statement.RETURN_GENERATED_KEYS);
-            statement.setString(1, debit);
-            return statement;
-        }, key);
-        eventId = Objects.requireNonNull(key.getKey()).longValue();
-        jdbc.update("""
-                INSERT INTO event_products (
-                    event_product_id, event_id, product_code, product_name, product_status,
-                    payout_cycle, payout_max_amount, created_datetime, updated_datetime
-                ) VALUES (?, ?, 'TX1', '일일캐시', 'ACTIVE', 'DAILY', ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
-                """, PRODUCT_ID, eventId, MAX_AMOUNT);
+            var key = new GeneratedKeyHolder();
+            jdbc.update(connection -> {
+                var statement = connection.prepareStatement("""
+                        INSERT INTO event_main (
+                            event_dept_code, event_type, event_year, event_name, event_status,
+                            event_start_datetime, event_end_datetime, event_account,
+                            event_amount, created_datetime, updated_datetime
+                        ) VALUES ('TEST', 'CASH', 2026, '일일 캐시 지급 이벤트', 'ACTIVE',
+                            '2026-11-01 00:00:00', '2026-12-31 14:59:00', ?, 0,
+                            UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                        """, Statement.RETURN_GENERATED_KEYS);
+                statement.setString(1, debit);
+                return statement;
+            }, key);
+            eventId = Objects.requireNonNull(key.getKey()).longValue();
+            jdbc.update("""
+                    INSERT INTO event_products (
+                        event_product_id, event_id, product_code, product_name, product_status,
+                        payout_cycle, payout_max_amount, created_datetime, updated_datetime
+                    ) VALUES (?, ?, 'TX1', '일일캐시', 'ACTIVE', 'DAILY', ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                    """, PRODUCT_ID, eventId, MAX_AMOUNT);
+            return new CommittedFixtures.Owner(List.of(customer, funder), eventId, PRODUCT_ID);
+        });
         receiveAt(RECEPTION);
     }
 
     @AfterEach
     void cleanTestFixtures() {
-        jdbc.update("DELETE FROM events_payouts_history WHERE customer_no = ? AND event_product_id = ?",
-                customer, PRODUCT_ID);
-        jdbc.update("DELETE FROM events_payouts WHERE customer_no = ? AND event_product_id = ?", customer, PRODUCT_ID);
-        jdbc.update("DELETE FROM event_products WHERE event_product_id = ? AND event_id = ?", PRODUCT_ID, eventId);
-        jdbc.update("DELETE FROM event_main WHERE event_id = ?", eventId);
-        jdbc.update("DELETE FROM accounts WHERE customer_no IN (?, ?)", customer, funder);
-        jdbc.update("DELETE FROM customers WHERE customer_no IN (?, ?)", customer, funder);
+        if (fixtures != null) {
+            fixtures.clean();
+        }
     }
 
     /**
@@ -725,5 +731,6 @@ class EventPayoutClaimIntegrationTest {
                     created_datetime, updated_datetime
                 ) VALUES (?, ?, '2026-10-01', 'DEPOSIT', ?, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
                 """, accountNo, customerNo, status, balance);
+        fixtures.accountInserted(accountNo);
     }
 }

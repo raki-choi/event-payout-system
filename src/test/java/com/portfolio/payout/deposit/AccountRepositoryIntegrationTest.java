@@ -1,6 +1,7 @@
 
 package com.portfolio.payout.deposit;
 
+import com.portfolio.payout.testsupport.IsolatedMysqlTest;
 import com.portfolio.payout.deposit.domain.Account;
 import com.portfolio.payout.deposit.repository.AccountRepository;
 
@@ -18,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * JDBC로 작성한 계좌를 PK와 고객번호로 조회해 소유 관계와 잔액 매핑을 확인한다. 테스트 트랜잭션에서 읽은 값으로 검증한다.
  */
+@IsolatedMysqlTest
 @SpringBootTest
 @Transactional
 class AccountRepositoryIntegrationTest {

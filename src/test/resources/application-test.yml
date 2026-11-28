@@ -1,0 +1,8 @@
+spring:
+  datasource:
+    url: jdbc:mysql://127.0.0.1:3308/event_payout_test
+    username: payout_test_app
+    password: ${PAYOUT_TEST_APP_PASSWORD}
+  sql:
+    init:
+      mode: never

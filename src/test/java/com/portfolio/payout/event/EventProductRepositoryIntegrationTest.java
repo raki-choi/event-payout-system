@@ -1,5 +1,6 @@
 package com.portfolio.payout.event;
 
+import com.portfolio.payout.testsupport.IsolatedMysqlTest;
 import com.portfolio.payout.event.domain.EventProduct;
 import com.portfolio.payout.event.repository.EventProductRepository;
 
@@ -26,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * 이벤트별 상품 식별, 지급 상한 매핑과 MySQL 제약을 검증한다. 상품 상한은 지급액 자체를 뜻하지 않는다.
  */
+@IsolatedMysqlTest
 @SpringBootTest
 @Transactional
 class EventProductRepositoryIntegrationTest {

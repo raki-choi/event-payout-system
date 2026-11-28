@@ -1,6 +1,7 @@
 
 package com.portfolio.payout.common.customer;
 
+import com.portfolio.payout.testsupport.IsolatedMysqlTest;
 import com.portfolio.payout.common.customer.domain.Customer;
 import com.portfolio.payout.common.customer.repository.CustomerRepository;
 
@@ -17,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * 테스트 트랜잭션에서 JDBC로 작성한 고객 원장을 JPA로 조회해 고객 식별자와 상태 매핑을 확인한다.
  */
+@IsolatedMysqlTest
 @SpringBootTest
 @Transactional
 class CustomerRepositoryIntegrationTest {

@@ -1,6 +1,8 @@
 
 package com.portfolio.payout.deposit.service;
 
+import com.portfolio.payout.testsupport.CommittedFixtures;
+import com.portfolio.payout.testsupport.IsolatedMysqlTest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -8,7 +10,6 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.test.context.ActiveProfiles;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -26,8 +27,8 @@ import static org.assertj.core.api.Assertions.*;
  * MySQL에서 기존 수신 이체의 잔액·계좌원장 원자성, UUID 중복 거부, 계좌 잠금과 동시 순번을 검증한다. 데드락 항목은 SQL 잠금 동작 자체를
  * 관찰한다.
  */
+@IsolatedMysqlTest
 @SpringBootTest
-@ActiveProfiles("local")
 class DepositTransferServiceIntegrationTest {
 
     private static final LocalDate TRAN_DATE =
@@ -46,6 +47,8 @@ class DepositTransferServiceIntegrationTest {
     private String fromAccountNo;
     private String toAccountNo;
 
+    private CommittedFixtures fixtures;
+
     @BeforeEach
     void setUp() {
 
@@ -58,22 +61,26 @@ class DepositTransferServiceIntegrationTest {
         fromAccountNo = "T5A" + suffix;
         toAccountNo = "T5B" + suffix;
 
-        jdbcTemplate.update("""
-            INSERT INTO customers (
-                customer_no, join_date, status,
-                created_datetime, updated_datetime
-            )
-            VALUES (
-                ?, ?, 'ACTIVE',
-                UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)
-            )
-            """,
-                customerNo,
-                Date.valueOf(TRAN_DATE)
-        );
+        fixtures = new CommittedFixtures(jdbcTemplate);
+        fixtures.create(() -> {
+            jdbcTemplate.update("""
+                INSERT INTO customers (
+                    customer_no, join_date, status,
+                    created_datetime, updated_datetime
+                )
+                VALUES (
+                    ?, ?, 'ACTIVE',
+                    UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)
+                )
+                """,
+                    customerNo,
+                    Date.valueOf(TRAN_DATE)
+            );
 
-        insertAccount(fromAccountNo, 100_000L);
-        insertAccount(toAccountNo, 50_000L);
+            insertAccount(fromAccountNo, 100_000L);
+            insertAccount(toAccountNo, 50_000L);
+            return new CommittedFixtures.Owner(customerNo);
+        });
     }
 
     private void insertAccount(
@@ -98,32 +105,14 @@ class DepositTransferServiceIntegrationTest {
                 Date.valueOf(TRAN_DATE),
                 balance
         );
+        fixtures.accountInserted(accountNo);
     }
 
     @AfterEach
     void tearDown() {
-
-        // FK 참조 관계를 고려하여 자식부터 삭제
-        jdbcTemplate.update("""
-            DELETE FROM account_entries
-            WHERE account_no IN (?, ?)
-            """,
-                fromAccountNo, toAccountNo
-        );
-
-        jdbcTemplate.update("""
-            DELETE FROM accounts
-            WHERE account_no IN (?, ?)
-            """,
-                fromAccountNo, toAccountNo
-        );
-
-        jdbcTemplate.update("""
-            DELETE FROM customers
-            WHERE customer_no = ?
-            """,
-                customerNo
-        );
+        if (fixtures != null) {
+            fixtures.clean();
+        }
     }
 
     private TransferCommand command(
