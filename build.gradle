@@ -32,6 +32,8 @@ dependencies {
 }
 
 tasks.named('test') {
+	// The database and its connection settings can change between runs.
+	outputs.upToDateWhen { false }
 	useJUnitPlatform()
 	systemProperty 'user.timezone', 'UTC'
 }

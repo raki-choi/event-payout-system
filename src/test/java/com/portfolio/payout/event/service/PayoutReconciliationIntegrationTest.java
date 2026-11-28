@@ -1,5 +1,8 @@
 package com.portfolio.payout.event.service;
 
+import com.portfolio.payout.testsupport.CommittedFixtures;
+import com.portfolio.payout.testsupport.IsolatedMysqlTest;
+import com.portfolio.payout.testsupport.TestMysql;
 import com.portfolio.payout.deposit.repository.AccountEntryRepository;
 import com.portfolio.payout.event.domain.EventPayoutHistory;
 import com.portfolio.payout.event.repository.EventPayoutHistoryRepository;
@@ -8,18 +11,22 @@ import com.zaxxer.hikari.HikariDataSource;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import org.awaitility.Awaitility;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.mockito.stubbing.Answer;
@@ -29,12 +36,9 @@ import org.springframework.jdbc.UncategorizedSQLException;
 import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.ConnectionHolder;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.support.JdbcTransactionManager;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.test.annotation.DirtiesContext;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -46,7 +50,6 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.IOException;
-import java.net.URI;
 import java.nio.ByteBuffer;
 import java.security.SecureRandom;
 import java.sql.SQLException;
@@ -59,6 +62,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
@@ -91,13 +95,14 @@ import static org.mockito.Mockito.when;
  * 실제 MySQL에서 TX4의 상태 전이와 고객 요청 연계, 거래 증거, 마스터 경합 및 실패 원자성을 검증한다.
  * 별도 JDBC 연결로 커밋 결과를 관찰하고 로컬 TCP 프록시로 COMMIT 단절 위치를 제어한다.
  */
+@IsolatedMysqlTest
+@Execution(ExecutionMode.SAME_THREAD)
 @SpringBootTest(properties = "event-payout.daily-product-id=700004")
 @ExtendWith(OutputCaptureExtension.class)
+@Import(PayoutReconciliationIntegrationTest.ProxyConfiguration.class)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class PayoutReconciliationIntegrationTest {
 
-    private static final String DEFAULT_URL =
-            "jdbc:mysql://127.0.0.1:3307/event_payout?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true";
     private static final Instant STARTED = Instant.parse("2026-11-24T14:55:00.123456Z");
     private static final Instant EXPIRES = STARTED.plusSeconds(600);
     private static final Instant CUSTOMER_START = STARTED.minusSeconds(1800);
@@ -105,24 +110,21 @@ class PayoutReconciliationIntegrationTest {
     private static final LocalDate BUSINESS_DATE = LocalDate.parse("2026-11-24");
     private static final long PRODUCT_ID = 700004;
 
-    private static String directUrl;
-    private static MysqlCommitFaultProxy proxy;
+    @TestConfiguration(proxyBeanMethods = false)
+    static class ProxyConfiguration {
+        @Bean
+        MysqlCommitFaultProxy mysqlProxy(TestMysql verifiedMysql) throws IOException {
+            return new MysqlCommitFaultProxy(TestMysql.HOST, TestMysql.PORT);
+        }
 
-    @DynamicPropertySource
-    static void useMysqlProxy(DynamicPropertyRegistry registry) throws IOException {
-        directUrl = System.getProperty("spring.datasource.url",
-                System.getenv().getOrDefault("SPRING_DATASOURCE_URL", DEFAULT_URL));
-        var server = URI.create(directUrl.substring("jdbc:".length()));
-        proxy = new MysqlCommitFaultProxy(server.getHost(), server.getPort() == -1 ? 3306 : server.getPort());
-        // 테스트 TCP 프록시가 SQL 명령을 읽도록 평문 COM_QUERY를 사용한다.
-        var parameters = server.getRawQuery() == null ? "" : server.getRawQuery().replaceAll(
-                "(?i)(^|&)(sslMode|useSSL|requireSSL|useCompression|useServerPrepStmts)=[^&]*", "");
-        registry.add("spring.datasource.url", () -> "jdbc:mysql://127.0.0.1:" + proxy.port()
-                + server.getRawPath() + "?sslMode=DISABLED&useCompression=false&useServerPrepStmts=false&allowPublicKeyRetrieval=true"
-                + (parameters.isEmpty() ? "" : "&" + parameters));
-        registry.add("spring.datasource.hikari.connection-init-sql", () -> "SET SESSION innodb_lock_wait_timeout = 3");
+        @Bean
+        TestMysql.ProxyPort mysqlProxyPort(MysqlCommitFaultProxy proxy) {
+            return new TestMysql.ProxyPort(proxy.port());
+        }
     }
 
+    @Autowired MysqlCommitFaultProxy proxy;
+    private JdbcTemplate performance;
     @Autowired EventPayoutService customerRequests;
     @Autowired PayoutReconciliationTransaction reconciliationTransaction;
     @Autowired PayoutExecutionService execution;
@@ -138,8 +140,6 @@ class PayoutReconciliationIntegrationTest {
     @MockitoSpyBean EventPayoutHistoryRepository history;
     @MockitoSpyBean EventPayoutRepository payouts;
     @MockitoSpyBean AccountEntryRepository accountEntries;
-    @Value("${spring.datasource.username}") String username;
-    @Value("${spring.datasource.password}") String password;
 
     private JdbcTemplate observer;
     private String customer;
@@ -150,52 +150,91 @@ class PayoutReconciliationIntegrationTest {
     private long payoutId;
     private UUID uuid;
 
+    @Autowired TestMysql testMysql;
+    private CommittedFixtures fixtures;
+
     @BeforeEach
     void setUp() {
-        observer = new JdbcTemplate(new DriverManagerDataSource(directUrl, username, password));
-        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        observer = testMysql.directJdbc();
+        performance = testMysql.performanceJdbc();
+        String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         customer = "TC" + suffix;
         funder = "TF" + suffix;
         debit = "D-" + suffix;
         credit = "C-" + suffix;
-        insertAccount(debit, funder, 10_000);
-        insertAccount(credit, customer, 500);
-        eventId = insertKey("""
-                INSERT INTO event_main (event_dept_code, event_type, event_year, event_name, event_status,
-                    event_start_datetime, event_end_datetime, event_account, event_amount,
-                    created_datetime, updated_datetime)
-                VALUES ('TEST', 'CASH', 2026, '일일 캐시', 'ACTIVE', '2026-11-01', '2026-12-31', ?, 0,
-                    UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
-                """, debit);
-        observer.update("""
-                INSERT INTO event_products (event_product_id, event_id, product_code, product_name, product_status,
-                    payout_cycle, payout_max_amount, created_datetime, updated_datetime)
-                VALUES (?, ?, 'TX4', '일일 캐시', 'ACTIVE', 'DAILY', 500, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
-                """, PRODUCT_ID, eventId);
-        uuid = UUID.randomUUID();
-        payoutId = insertPayout(BUSINESS_DATE, uuid);
-        insertHistory(payoutId, uuid, 1, 1, "PROCESSING", BUSINESS_DATE.toString());
+        fixtures = new CommittedFixtures(observer);
+        fixtures.create(() -> {
+            insertAccount(debit, funder, 10_000);
+            insertAccount(credit, customer, 500);
+            eventId = insertKey("""
+                    INSERT INTO event_main (event_dept_code, event_type, event_year, event_name, event_status,
+                        event_start_datetime, event_end_datetime, event_account, event_amount,
+                        created_datetime, updated_datetime)
+                    VALUES ('TEST', 'CASH', 2026, '일일 캐시', 'ACTIVE', '2026-11-01', '2026-12-31', ?, 0,
+                        UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                    """, debit);
+            observer.update("""
+                    INSERT INTO event_products (event_product_id, event_id, product_code, product_name, product_status,
+                        payout_cycle, payout_max_amount, created_datetime, updated_datetime)
+                    VALUES (?, ?, 'TX4', '일일 캐시', 'ACTIVE', 'DAILY', 500, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                    """, PRODUCT_ID, eventId);
+            uuid = UUID.randomUUID();
+            payoutId = insertPayout(BUSINESS_DATE, uuid);
+            insertHistory(payoutId, uuid, 1, 1, "PROCESSING", BUSINESS_DATE.toString());
+            return new CommittedFixtures.Owner(List.of(customer, funder), eventId, PRODUCT_ID);
+        });
         when(payoutClock.instant()).thenReturn(EXPIRES.plusSeconds(1));
         when(payoutRandom.nextLong(500L)).thenReturn(99L);
     }
 
     @AfterEach
-    void cleanFixtures() {
+    void cleanTestFixtures() {
         proxy.clearFault();
-        observer.update("DELETE FROM account_entries WHERE account_no IN (?, ?)", debit, credit);
-        observer.update("DELETE FROM events_payouts_history WHERE event_product_id = ?", PRODUCT_ID);
-        observer.update("DELETE FROM events_payouts WHERE event_product_id = ?", PRODUCT_ID);
-        observer.update("DELETE FROM event_products WHERE event_product_id = ?", PRODUCT_ID);
-        observer.update("DELETE FROM event_main WHERE event_id = ?", eventId);
-        observer.update("DELETE FROM accounts WHERE account_no IN (?, ?)", debit, credit);
-        observer.update("DELETE FROM customers WHERE customer_no IN (?, ?)", customer, funder);
+        if (fixtures != null) {
+            fixtures.clean();
+        }
     }
 
-    @AfterAll
-    static void closeProxy() throws IOException {
-        if (proxy != null) {
-            proxy.close();
+    /**
+     * 완료 지급이 있는 상품 700004에 다른 fixture가 충돌하는 경우를 검증한다.
+     * 최초 이체가 커밋된 상태에서 동일 setup 및 정리를 실행해 이전 지급의 업무키, UUID,
+     * 지급 이력, 거래원장과 잔액이 한 필드도 바뀌지 않는지 독립 JDBC로 확인한다.
+     */
+    @Test
+    void fixtureSetupCollisionPreservesExistingCompletedPayout() {
+        execution.execute(claim(), new PayoutExecutionService.CompletionObservation());
+        assertCompletedPayment();
+        assertHistory(uuid, List.of("PROCESSING", "COMPLETED"));
+        var before = completedFixtureSnapshot();
+
+        var collidingTest = new PayoutReconciliationIntegrationTest();
+        collidingTest.testMysql = testMysql;
+        collidingTest.proxy = proxy;
+        try {
+            assertThatThrownBy(collidingTest::setUp)
+                    .isInstanceOf(DuplicateKeyException.class)
+                    .hasMessageContaining("700004");
+        } finally {
+            collidingTest.cleanTestFixtures();
         }
+
+        assertThat(completedFixtureSnapshot()).usingRecursiveComparison().isEqualTo(before);
+        assertThat(observer.queryForObject("SELECT COUNT(*) FROM customers WHERE customer_no IN (?, ?)",
+                Long.class, collidingTest.customer, collidingTest.funder)).isZero();
+        assertThat(observer.queryForObject("SELECT COUNT(*) FROM event_main WHERE event_id = ?",
+                Long.class, collidingTest.eventId)).isZero();
+    }
+
+    private List<List<Map<String, Object>>> completedFixtureSnapshot() {
+        return List.of(
+                observer.queryForList("SELECT * FROM event_products WHERE event_product_id = ?", PRODUCT_ID),
+                observer.queryForList("SELECT * FROM events_payouts WHERE payout_id = ?", payoutId),
+                observer.queryForList("SELECT * FROM events_payouts_history WHERE payout_id = ? ORDER BY tran_seq",
+                        payoutId),
+                observer.queryForList("SELECT * FROM account_entries WHERE tran_uuid = ? ORDER BY entry_id",
+                        binary(uuid)),
+                observer.queryForList("SELECT * FROM accounts WHERE account_no IN (?, ?) ORDER BY account_no",
+                        debit, credit));
     }
 
     /**
@@ -386,7 +425,7 @@ class PayoutReconciliationIntegrationTest {
                     assertBusy(peer.get(5, TimeUnit.SECONDS).reconciliation(), payoutId, uuid);
                 }
                 assertThat(first).isNotDone();
-                assertThat(observer.queryForObject("""
+                assertThat(performance.queryForObject("""
                         SELECT COUNT(*) FROM performance_schema.events_statements_history
                         WHERE MYSQL_ERRNO = 3572 AND LOWER(SQL_TEXT) = ?
                         """, Integer.class,
@@ -1475,7 +1514,7 @@ class PayoutReconciliationIntegrationTest {
     private void awaitMasterLockWait(int count) {
         Awaitility.await("대기형 FOR UPDATE의 실제 InnoDB 잠금 대기")
                 .pollInterval(Duration.ofMillis(25)).atMost(Duration.ofSeconds(5)).until(() ->
-                        observer.queryForObject("""
+                        performance.queryForObject("""
                                 SELECT COUNT(DISTINCT waits.REQUESTING_THREAD_ID)
                                 FROM performance_schema.data_lock_waits waits
                                 JOIN performance_schema.data_locks locks
@@ -1483,11 +1522,11 @@ class PayoutReconciliationIntegrationTest {
                                     AND locks.ENGINE_LOCK_ID = waits.REQUESTING_ENGINE_LOCK_ID
                                 JOIN performance_schema.threads threads
                                     ON threads.THREAD_ID = waits.REQUESTING_THREAD_ID
-                                WHERE locks.OBJECT_SCHEMA = DATABASE() AND locks.OBJECT_NAME = 'events_payouts'
+                                WHERE locks.OBJECT_SCHEMA = ? AND locks.OBJECT_NAME = 'events_payouts'
                                     AND locks.INDEX_NAME = 'PRIMARY' AND locks.LOCK_DATA = ?
                                     AND LOWER(threads.PROCESSLIST_INFO) LIKE '%for update%'
                                     AND LOWER(threads.PROCESSLIST_INFO) NOT LIKE '%nowait%'
-                                """, Integer.class, Long.toString(payoutId)) >= count);
+                                """, Integer.class, TestMysql.SCHEMA, Long.toString(payoutId)) >= count);
     }
 
     private TransactionTemplate observerTransaction() {
@@ -1522,7 +1561,7 @@ class PayoutReconciliationIntegrationTest {
 
     private void verifyRealNowaitSql(List<String> exceptionPath, String jdbcMessage) {
         String expectedSql = "select * from events_payouts where payout_id = " + payoutId + " for update nowait";
-        var statement = observer.queryForMap("""
+        var statement = performance.queryForMap("""
                 SELECT THREAD_ID, EVENT_ID, SQL_TEXT, MYSQL_ERRNO, RETURNED_SQLSTATE, MESSAGE_TEXT
                 FROM performance_schema.events_statements_history
                 WHERE MYSQL_ERRNO = 3572 AND LOWER(SQL_TEXT) = ?
@@ -1530,12 +1569,12 @@ class PayoutReconciliationIntegrationTest {
                 """, expectedSql);
         assertThat(statement.get("RETURNED_SQLSTATE")).isEqualTo("HY000");
         assertThat(statement.get("MESSAGE_TEXT")).isEqualTo(jdbcMessage);
-        var definition = observer.queryForMap("""
+        var definition = performance.queryForMap("""
                 SELECT ERROR_NAME, SQL_STATE FROM performance_schema.events_errors_summary_global_by_error
                 WHERE ERROR_NUMBER = 3572
                 """);
         assertThat(definition).containsEntry("ERROR_NAME", "ER_LOCK_NOWAIT").containsEntry("SQL_STATE", "HY000");
-        assertThat(observer.queryForObject("""
+        assertThat(performance.queryForObject("""
                 SELECT COUNT(*) FROM performance_schema.events_statements_history
                 WHERE THREAD_ID = ? AND EVENT_ID > ? AND LOWER(SQL_TEXT) = 'rollback' AND MYSQL_ERRNO = 0
                 """, Integer.class, statement.get("THREAD_ID"), statement.get("EVENT_ID"))).isPositive();
@@ -1677,6 +1716,7 @@ class PayoutReconciliationIntegrationTest {
                     created_datetime, updated_datetime)
                 VALUES (?, ?, '2026-11-01', 'DEMAND', 'ACTIVE', ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
                 """, account, owner, balance);
+        fixtures.accountInserted(account);
     }
 
     private long insertKey(String sql, Object... parameters) {

@@ -20,6 +20,62 @@
 - Step 8-1 작업의 기준은 PR #9 병합 커밋 `de75145b84633f50d5c409945a0977bbca213f68`입니다. 작업 브랜치는 `step-8-1-reconciliation`입니다.
 - Step 8-2의 기준은 Step 8-1을 병합한 GitHub `main` 커밋 `9468e607ebd4770256218c23565fc78fb4e7c1d7`입니다. 구현 브랜치는 `step-8-2-customer-reconciliation`입니다.
 
+## 1단계 격리 MySQL에서 통합 테스트 실행
+
+개발 환경은 `compose.yaml`의 `127.0.0.1:3307`을 사용한다. DB 통합 테스트는 별도 Compose 프로젝트 `event-payout-test`의 `127.0.0.1:3308`과 `event_payout_test` 스키마를 사용한다. 두 Compose 파일은 공식 MySQL 8.4.13.1 이미지의 같은 OCI index digest에 고정되어 있다. 2026-11-28 Linux amd64 검증에서는 빈 테스트 DB에 V1~V7이 적용됐다. 8.4.13.0의 테스트 볼륨을 8.4.13.1로 기동한 뒤 완료 지급, 양쪽 계좌 잔액, 거래원장, 지급 이력, Flyway 이력이 동일했고 기존 244건과 추가 8건이 모두 통과했다.
+
+Java 21 JDK와 Docker Compose를 준비한다. 비밀번호와 인스턴스 표식은 각각 별도의 64자리 소문자 16진수로 생성한다. `.env.test`는 최초 생성 후 보관하고 테스트 컨테이너와 Gradle에 함께 전달한다.
+
+Linux/macOS:
+
+```bash
+if [ ! -f .env.test ]; then
+    (
+        umask 077
+        for key in PAYOUT_TEST_MYSQL_ROOT_PASSWORD PAYOUT_TEST_APP_PASSWORD \
+                   PAYOUT_TEST_OBSERVER_PASSWORD PAYOUT_TEST_INSTANCE_TOKEN; do
+            printf '%s=%s\n' "$key" "$(openssl rand -hex 32)"
+        done > .env.test
+    )
+fi
+set -a
+. ./.env.test
+set +a
+docker compose --env-file .env.test -f compose.test.yaml up -d --wait
+bash gradlew test
+```
+
+Windows PowerShell:
+
+```powershell
+if (-not (Test-Path .env.test)) {
+    $keys = 'PAYOUT_TEST_MYSQL_ROOT_PASSWORD', 'PAYOUT_TEST_APP_PASSWORD',
+            'PAYOUT_TEST_OBSERVER_PASSWORD', 'PAYOUT_TEST_INSTANCE_TOKEN'
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $keys | ForEach-Object {
+            $key = $_
+            $bytes = New-Object byte[] 32
+            $rng.GetBytes($bytes)
+            "$key=$(-join ($bytes | ForEach-Object { $_.ToString('x2') }))"
+        } | Set-Content -Encoding ascii .env.test
+    } finally {
+        $rng.Dispose()
+    }
+}
+Get-Content .env.test | ForEach-Object {
+    $key, $value = $_ -split '=', 2
+    [Environment]::SetEnvironmentVariable($key, $value, 'Process')
+}
+docker compose --env-file .env.test -f compose.test.yaml up -d --wait
+.\gradlew.bat test
+```
+
+- 계정과 표식은 테스트 볼륨 최초 초기화 시 등록된다. 같은 볼륨을 다시 쓸 때는 처음에 사용한 `.env.test`를 사용한다. 테스트 종료 후 볼륨을 보존하며 멈추려면 동일한 Compose 명령의 `up -d --wait`를 `stop`으로 바꾼다.
+- 자동 Flyway 및 모든 JDBC 통합 테스트는 테스트 전용 앱 계정으로 접속한다. `test` 프로파일, 전용 주소·스키마·계정, 인스턴스 표식, 서버 UUID와 실제 grants를 확인한다. TX4의 TCP 프록시는 검증된 서버로만 전달하며 별도 관측 계정으로 NOWAIT 증거를 읽는다.
+- Setup을 커밋한 경우에만 소유 고객·계좌 및 이벤트 상품의 FK로 확인한 행을 같은 정리 트랜잭션에서 삭제한다. setup 결과를 확인하지 못하면 정리를 건너뛰고, 정리 중 FK 등 오류가 발생하면 전체를 롤백한다.
+- 기존 개발 컨테이너의 이미지 전환은 백업·복원 가능성 확인과 사용자 승인 이후 별도로 수행한다.
+
 ## 승인된 금융거래 정책 (2026-11-22)
 
 - **금융거래 1회 실행:** MySQL 데드락이 확인되어도 TX2, 내부 이체 또는 동일 UUID를 **자동 재시도하지 않습니다**.

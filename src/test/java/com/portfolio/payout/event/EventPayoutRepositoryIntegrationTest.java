@@ -1,5 +1,6 @@
 package com.portfolio.payout.event;
 
+import com.portfolio.payout.testsupport.IsolatedMysqlTest;
 import com.portfolio.payout.event.domain.EventPayout;
 import com.portfolio.payout.event.domain.EventProduct;
 import com.portfolio.payout.event.repository.EventPayoutRepository;
@@ -29,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * MySQL 지급 마스터의 업무키·UUID 매핑, DB 무결성 제약, 트랜잭션 안의 비관적 조회를 검증한다. 실제 지급 실행은 다루지 않는다.
  */
+@IsolatedMysqlTest
 @SpringBootTest
 @Transactional
 class EventPayoutRepositoryIntegrationTest {

@@ -1,5 +1,6 @@
 package com.portfolio.payout.event;
 
+import com.portfolio.payout.testsupport.IsolatedMysqlTest;
 import com.portfolio.payout.event.domain.EventPayout;
 import com.portfolio.payout.event.domain.EventPayoutHistory;
 import com.portfolio.payout.event.domain.EventProduct;
@@ -32,6 +33,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * MySQL 8.4의 Flyway V1~V7 환경에서 지급 이력의 매핑, 조회, 제약과 인덱스를 검사한다. 테스트 트랜잭션 안의 이력 읽기와 SQL 오류를
  * 관찰하며 지급 서비스의 상태 전이는 별도 범위다.
  */
+@IsolatedMysqlTest
 @SpringBootTest
 @Transactional
 class EventPayoutHistoryRepositoryIntegrationTest {

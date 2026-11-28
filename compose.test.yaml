@@ -1,0 +1,38 @@
+name: event-payout-test
+
+services:
+  mysql-test:
+    image: mysql:8.4.13.1@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00
+    command:
+      - --default-time-zone=+00:00
+      - --partial-revokes=ON
+      - --performance-schema-consumer-events-statements-history=ON
+    ports:
+      - "127.0.0.1:3308:3306"
+    environment:
+      TZ: UTC
+      MYSQL_ROOT_HOST: localhost
+      MYSQL_ROOT_PASSWORD: ${PAYOUT_TEST_MYSQL_ROOT_PASSWORD:?Set PAYOUT_TEST_MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: event_payout_test
+      PAYOUT_TEST_APP_PASSWORD: ${PAYOUT_TEST_APP_PASSWORD:?Set PAYOUT_TEST_APP_PASSWORD}
+      PAYOUT_TEST_OBSERVER_PASSWORD: ${PAYOUT_TEST_OBSERVER_PASSWORD:?Set PAYOUT_TEST_OBSERVER_PASSWORD}
+      PAYOUT_TEST_INSTANCE_TOKEN: ${PAYOUT_TEST_INSTANCE_TOKEN:?Set PAYOUT_TEST_INSTANCE_TOKEN}
+    volumes:
+      - mysql_test_data:/var/lib/mysql
+      - ./docker/test-mysql/01-test-accounts.sh:/docker-entrypoint-initdb.d/01-test-accounts.sh:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          actual=$$(MYSQL_PWD="$$PAYOUT_TEST_OBSERVER_PASSWORD"
+          mysql --protocol=TCP --host=127.0.0.1 --user=payout_test_observer
+          --batch --skip-column-names
+          --execute='SELECT token FROM event_payout_test_guard.instance_identity')
+          && [ "$$actual" = "$$PAYOUT_TEST_INSTANCE_TOKEN" ]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+volumes:
+  mysql_test_data:

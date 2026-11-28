@@ -1,11 +1,13 @@
 package com.portfolio.payout;
 
+import com.portfolio.payout.testsupport.IsolatedMysqlTest;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 
 /**
  * 애플리케이션의 부팅 경로를 확인하는 Spring Boot 통합 테스트다. 개별 지급 요청이나 원장 변경은 이 클래스의 검증 범위에 포함되지 않는다.
  */
+@IsolatedMysqlTest
 @SpringBootTest
 class EventPayoutSystemApplicationTests {
 

@@ -77,7 +77,7 @@ Windows PowerShell(Gradle Wrapper):
 .\gradlew.bat test --tests "com.portfolio.payout.deposit.service.DepositTransferServiceIntegrationTest"
 ```
 
-`test`는 테스트 작업을 실행하고 `--tests`는 지정한 테스트 클래스/메서드만 실행하도록 필터링합니다. 위에 명시한 통합 테스트는 **실제로 존재**하며 `@ActiveProfiles("local")`을 사용합니다. 격리된 Codex 환경에서 해당 로컬 설정이 제공된다고 가정하지 마세요. 통합 테스트에는 연결 가능한 MySQL, 적절한 local 프로파일 및 `DB_USERNAME`/`DB_PASSWORD` 환경변수가 필요합니다. 실행하지 못하거나 차단된 테스트는 해당 상태 그대로 보고하고 PASS로 표기하지 마세요.
+`test`는 전체 테스트를 실행하고 `--tests`는 해당 클래스나 메서드만 실행합니다. MySQL 통합 테스트는 `@IsolatedMysqlTest`를 사용합니다. Java 21 JDK, 별도 MySQL Compose, 테스트 자격을 [HANDOFF.md](HANDOFF.md#1단계-격리-mysql에서-통합-테스트-실행)에 따라 준비하세요. 개발 DB 연결 문자열과 `DB_USERNAME`/`DB_PASSWORD`는 앱의 개발 실행에서 사용합니다. 차단되거나 실행하지 못한 테스트는 실제 상태를 보고하세요.
 
 ## 응답 형식
 
