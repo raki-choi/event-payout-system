@@ -863,7 +863,8 @@ class PayoutReconciliationIntegrationTest {
             insertEntry(uuid, credit, customer, "CREDIT", 100, BUSINESS_DATE, 1);
         }
         if ("extra".equals(defect)) {
-            insertEntry(uuid, debit, funder, "DEBIT", -100, BUSINESS_DATE.plusDays(1), 1);
+            // 별도 종류의 세 번째 행은 복합 UNIQUE를 통과하므로 대사 검증 대상이다.
+            insertEntry(uuid, debit, funder, "FEE", -100, BUSINESS_DATE.plusDays(1), 1);
         }
         assertReviewRecorded(reconcile(EXPIRES), uuid);
         assertThat(reconcile(EXPIRES).reason()).isEqualTo(ALREADY_UNDER_REVIEW);
@@ -886,7 +887,8 @@ class PayoutReconciliationIntegrationTest {
                 "CREDIT", "amount".equals(defect) ? 101 : "sign".equals(defect) ? -100 : 100,
                 "date".equals(defect) ? BUSINESS_DATE.plusDays(1) : BUSINESS_DATE, 2);
         if ("extra".equals(defect)) {
-            insertEntry(uuid, debit, funder, "DEBIT", -100, BUSINESS_DATE.plusDays(1), 1);
+            // 별도 종류의 세 번째 행은 복합 UNIQUE를 통과하므로 대사 검증 대상이다.
+            insertEntry(uuid, debit, funder, "FEE", -100, BUSINESS_DATE.plusDays(1), 1);
         }
         var result = reconcile(EXPIRES);
         assertThat(result.outcome()).isEqualTo(REVIEW_REQUIRED);

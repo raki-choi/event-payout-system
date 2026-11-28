@@ -2,9 +2,12 @@
 package com.portfolio.payout.deposit.service;
 
 import com.portfolio.payout.deposit.repository.AccountRepository;
+import com.portfolio.payout.deposit.repository.AccountEntryRepository;
 import com.portfolio.payout.testsupport.CommittedFixtures;
 import com.portfolio.payout.testsupport.IsolatedMysqlTest;
 import com.portfolio.payout.testsupport.TestMysql;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -15,6 +18,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.UnexpectedRollbackException;
@@ -28,7 +32,10 @@ import java.util.concurrent.*;
 
 import java.sql.SQLException;
 
+import static com.portfolio.payout.deposit.service.TransferConflictException.Reason.DUPLICATE_ACCOUNT_SEQUENCE;
+import static com.portfolio.payout.deposit.service.TransferConflictException.Reason.DUPLICATE_UUID;
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.doAnswer;
 
 /**
  * MySQL에서 기존 수신 이체의 잔액·계좌원장 원자성, UUID 중복 거부, 계좌 잠금과 동시 순번을 검증한다. 데드락 항목은 SQL 잠금 동작 자체를
@@ -52,6 +59,12 @@ class DepositTransferServiceIntegrationTest {
 
     @Autowired
     private AccountRepository accounts;
+
+    @MockitoSpyBean
+    private AccountEntryRepository entries;
+
+    @PersistenceContext
+    private EntityManager entityManager;
 
     @Autowired
     private TestMysql testMysql;
@@ -351,6 +364,205 @@ class DepositTransferServiceIntegrationTest {
         return connection.queryForList("""
                 SELECT tran_amount FROM account_entries WHERE tran_uuid = UUID_TO_BIN(?) ORDER BY tran_amount
                 """, Long.class, uuid.toString());
+    }
+
+    /**
+     * 서로 다른 계좌쌍이 같은 UUID로 실제 복합 UNIQUE에서 대기하도록 만든다.
+     * 선행 TX를 커밋하면 후행 TX 전체가 롤백되고, 롤백하면 후행 TX가 같은 UUID를 사용할 수 있어야 한다.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void disjointPairsContendForSameUuidUntilFirstTransactionEnds(boolean firstCommits) throws Exception {
+        String otherDebit = addAccount("-C", 100_000);
+        String otherCredit = addAccount("-D", 50_000);
+        UUID uuid = UUID.randomUUID();
+        var firstFlushed = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var direct = testMysql.directJdbc();
+
+        doAnswer(invocation -> {
+            // 후행 이체의 잔액 SQL이 UNIQUE 검사 전에 반영됐음을 같은 연결에서 확인한다.
+            entityManager.flush();
+            assertAccountPair(jdbcTemplate, otherDebit, otherCredit, 20);
+            return jdbcTemplate.queryForObject("""
+                    SELECT COALESCE(MAX(tran_seq), 0) FROM account_entries
+                    WHERE account_no = ? AND tran_date = ?
+                    """, Integer.class, otherDebit, TRAN_DATE);
+        }).when(entries).findMaxTranSeq(otherDebit, TRAN_DATE);
+
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = workers.submit(() -> readCommittedTransaction().executeWithoutResult(transaction -> {
+                transferService.transfer(command(uuid, 10));
+                firstFlushed.countDown();
+                awaitRelease(release);
+                if (!firstCommits) {
+                    transaction.setRollbackOnly();
+                }
+            }));
+            try {
+                awaitRelease(firstFlushed);
+                assertThat(entryAmounts(direct, uuid)).isEmpty();
+                var second = workers.submit(() -> catchThrowable(() -> transferService.transfer(
+                        new TransferCommand(otherDebit, otherCredit, 20, uuid, TRAN_DATE))));
+                testMysql.awaitLockWait("account_entries", "uk_account_entries_uuid_type");
+                assertThat(second).isNotDone();
+                release.countDown();
+                first.get(10, TimeUnit.SECONDS);
+                var failure = second.get(10, TimeUnit.SECONDS);
+                if (firstCommits) {
+                    assertThat(failure).isInstanceOfSatisfying(TransferConflictException.class,
+                            conflict -> assertThat(conflict.getReason()).isEqualTo(DUPLICATE_UUID));
+                    assertThat(failure).rootCause().isInstanceOfSatisfying(SQLException.class,
+                            sql -> assertThat(sql.getErrorCode()).isEqualTo(1062));
+                } else {
+                    assertThat(failure).isNull();
+                }
+            } finally {
+                release.countDown();
+            }
+        }
+
+        assertAccountPair(direct, fromAccountNo, toAccountNo, firstCommits ? 10 : 0);
+        assertAccountPair(direct, otherDebit, otherCredit, firstCommits ? 0 : 20);
+        assertThat(entryAmounts(direct, uuid)).containsExactly(firstCommits ? -10L : -20L, firstCommits ? 10L : 20L);
+        assertThat(direct.queryForList("""
+                SELECT account_no FROM account_entries WHERE tran_uuid = UUID_TO_BIN(?) ORDER BY tran_type DESC
+                """, String.class, uuid.toString())).containsExactly(
+                firstCommits ? fromAccountNo : otherDebit, firstCommits ? toAccountNo : otherCredit);
+    }
+
+    /**
+     * 동일 계좌쌍에 같은 UUID를 다른 금액으로 동시에 보내도 앞선 한 건만 반영돼야 한다.
+     * 후행 호출은 실제 계좌 잠금에서 대기한 뒤 사전 조회에서 이미 확정된 UUID를 거절한다.
+     */
+    @Test
+    void samePairRejectsConcurrentReplayWithDifferentAmount() throws Exception {
+        UUID uuid = UUID.randomUUID();
+        var flushed = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var direct = testMysql.directJdbc();
+
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = workers.submit(() -> readCommittedTransaction().executeWithoutResult(transaction -> {
+                transferService.transfer(command(uuid, 10));
+                flushed.countDown();
+                awaitRelease(release);
+            }));
+            try {
+                awaitRelease(flushed);
+                var second = workers.submit(() -> catchThrowable(() -> transferService.transfer(command(uuid, 20))));
+                testMysql.awaitLockWait("accounts", "PRIMARY");
+                release.countDown();
+                first.get(10, TimeUnit.SECONDS);
+                assertThat(second.get(10, TimeUnit.SECONDS)).isInstanceOfSatisfying(TransferConflictException.class,
+                        conflict -> {
+                            assertThat(conflict.getReason()).isEqualTo(DUPLICATE_UUID);
+                            assertThat(conflict.getCause()).isNull();
+                        });
+            } finally {
+                release.countDown();
+            }
+        }
+
+        assertAccountPair(direct, fromAccountNo, toAccountNo, 10);
+        assertThat(entryAmounts(direct, uuid)).containsExactly(-10L, 10L);
+    }
+
+    /**
+     * 서로 다른 계좌쌍과 UUID는 첫 거래가 열린 상태에서도 별도로 커밋할 수 있어야 한다.
+     * 복합 UNIQUE 도입으로 서로 무관한 이체가 전역 직렬화되는 경우를 검출한다.
+     */
+    @Test
+    void disjointPairsWithDifferentUuidsCommitIndependently() throws Exception {
+        String otherDebit = addAccount("-C", 100_000);
+        String otherCredit = addAccount("-D", 50_000);
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+        var direct = testMysql.directJdbc();
+
+        try (var worker = Executors.newVirtualThreadPerTaskExecutor()) {
+            readCommittedTransaction().executeWithoutResult(transaction -> {
+                transferService.transfer(command(first, 10));
+                var independent = worker.submit(() -> transferService.transfer(
+                        new TransferCommand(otherDebit, otherCredit, 20, second, TRAN_DATE)));
+                assertThatCode(() -> independent.get(5, TimeUnit.SECONDS)).doesNotThrowAnyException();
+                assertThat(entryAmounts(direct, first)).isEmpty();
+                assertThat(entryAmounts(direct, second)).containsExactly(-20L, 20L);
+            });
+        }
+
+        assertAccountPair(direct, fromAccountNo, toAccountNo, 10);
+        assertAccountPair(direct, otherDebit, otherCredit, 20);
+        assertThat(entryAmounts(direct, first)).containsExactly(-10L, 10L);
+    }
+
+    /**
+     * 잔액 변경 뒤 계좌별 순번만 충돌하게 만들어 UUID 중복 분류와 구분한다.
+     * 사전에 만든 충돌 행을 포함한 해당 TX의 원장·잔액·버전은 모두 원복되어야 한다.
+     */
+    @Test
+    void distinguishesAccountSequenceConflictFromDuplicateUuid() {
+        UUID probe = UUID.randomUUID();
+        UUID transfer = UUID.randomUUID();
+        var direct = testMysql.directJdbc();
+        doAnswer(invocation -> {
+            // 이미 읽은 다음 순번에 별도 UUID의 원장 행을 삽입해 실제 UNIQUE 위반을 유도한다.
+            jdbcTemplate.update("""
+                    INSERT INTO account_entries (account_no, tran_date, tran_seq, tran_type, tran_amount, customer_no,
+                        tran_uuid, created_datetime, updated_datetime)
+                    VALUES (?, ?, 1, 'DEBIT', -1, ?, UUID_TO_BIN(?), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                    """, fromAccountNo, TRAN_DATE, customerNo, probe.toString());
+            return 0;
+        }).when(entries).findMaxTranSeq(fromAccountNo, TRAN_DATE);
+
+        assertThatThrownBy(() -> transferService.transfer(command(transfer, 10)))
+                .isInstanceOfSatisfying(TransferConflictException.class,
+                        conflict -> assertThat(conflict.getReason()).isEqualTo(DUPLICATE_ACCOUNT_SEQUENCE))
+                .rootCause().isInstanceOfSatisfying(SQLException.class,
+                        sql -> assertThat(sql.getErrorCode()).isEqualTo(1062));
+
+        assertAccountPair(direct, fromAccountNo, toAccountNo, 0);
+        assertThat(entryAmounts(direct, transfer)).isEmpty();
+        assertThat(entryAmounts(direct, probe)).isEmpty();
+    }
+
+    /**
+     * 정상 이체는 같은 UUID에서 서로 반대 부호의 정확한 두 원장 행을 만든다.
+     * 0 이하 금액은 업무 입력에서 차단되어야 하며 기존 커밋 결과에 영향이 없어야 한다.
+     */
+    @Test
+    void signedPairAndAmountValidationRemainInTransferContract() {
+        var direct = testMysql.directJdbc();
+        UUID uuid = UUID.randomUUID();
+        transferService.transfer(command(uuid, 10));
+
+        assertThat(direct.queryForList("""
+                SELECT tran_type, tran_amount FROM account_entries
+                WHERE tran_uuid = UUID_TO_BIN(?) ORDER BY tran_type DESC
+                """, uuid.toString())).containsExactly(Map.of("tran_type", "DEBIT", "tran_amount", -10L),
+                Map.of("tran_type", "CREDIT", "tran_amount", 10L));
+        assertThatThrownBy(() -> transferService.transfer(command(UUID.randomUUID(), 0)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> transferService.transfer(command(UUID.randomUUID(), -10)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertAccountPair(direct, fromAccountNo, toAccountNo, 10);
+        assertThat(entryCount()).isEqualTo(2);
+    }
+
+    private void assertAccountPair(JdbcTemplate direct, String debit, String credit, long amount) {
+        assertThat(direct.queryForMap("SELECT balance, version FROM accounts WHERE account_no = ?", debit))
+                .containsEntry("balance", 100_000L - amount).containsEntry("version", amount == 0 ? 0L : 1L);
+        assertThat(direct.queryForMap("SELECT balance, version FROM accounts WHERE account_no = ?", credit))
+                .containsEntry("balance", 50_000L + amount).containsEntry("version", amount == 0 ? 0L : 1L);
+    }
+
+    private static void awaitRelease(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(10, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
     }
 
     /**
