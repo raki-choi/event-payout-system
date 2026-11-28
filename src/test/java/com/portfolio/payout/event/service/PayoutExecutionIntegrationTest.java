@@ -5,6 +5,7 @@ import com.portfolio.payout.testsupport.IsolatedMysqlTest;
 import com.portfolio.payout.testsupport.TestMysql;
 import com.portfolio.payout.deposit.service.DepositTransferService;
 import com.portfolio.payout.deposit.service.TransferCommand;
+import com.portfolio.payout.deposit.service.TransferConflictException;
 import com.portfolio.payout.event.domain.EventPayoutHistory;
 import com.portfolio.payout.event.repository.EventPayoutHistoryRepository;
 import jakarta.persistence.EntityManager;
@@ -61,6 +62,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -81,7 +83,7 @@ class PayoutExecutionIntegrationTest {
     private static final LocalDate BUSINESS_DATE = LocalDate.of(2026, 11, 24);
 
     @Autowired EventPayoutService service;
-    @Autowired PayoutClaimService claims;
+    @MockitoSpyBean PayoutClaimService claims;
     @Autowired JdbcTemplate jdbc;
     @Autowired PlatformTransactionManager transactions;
     @PersistenceContext EntityManager entityManager;
@@ -267,6 +269,109 @@ class PayoutExecutionIntegrationTest {
         assertThat(accountVersion(observer, debit)).isZero();
         assertThat(accountVersion(observer, credit)).isZero();
         verify(transfers, times(1)).transfer(any());
+    }
+
+    /**
+     * 일반 이체와 이벤트 TX2가 같은 UUID로 다른 계좌쌍에 기록하도록 경합시킨다.
+     * 지급이 복합 UNIQUE에서 패하면 TX3는 타 이체 증거로 실패 확정을 보류하고 TX4가 검토로 격리한다.
+     */
+    @Test
+    void payoutLosingUuidRaceDoesNotClaimOrdinaryTransferAsPayment() throws Exception {
+        String ordinaryDebit = guard + "-D";
+        String ordinaryCredit = guard + "-C";
+        insertAccount(ordinaryDebit, funder, 1_000);
+        insertAccount(ordinaryCredit, otherCustomer, 400);
+        var claim = claimOnly(customer);
+        // 실제 TX1이 커밋한 결과를 사용해 정상 오케스트레이터의 TX2·TX3로 진입한다.
+        doReturn(claim).when(claims).claim(any(PayoutClaimAttempt.class));
+        var ordinaryFlushed = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        PayoutExecutionException failure;
+
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var ordinary = workers.submit(() -> transaction().executeWithoutResult(status -> {
+                transfers.transfer(new TransferCommand(ordinaryDebit, ordinaryCredit, 25, claim.tranUuid(),
+                        BUSINESS_DATE));
+                ordinaryFlushed.countDown();
+                await(release);
+            }));
+            try {
+                await(ordinaryFlushed);
+                var payout = workers.submit(() -> assertThrows(PayoutExecutionException.class,
+                        () -> service.requestCheckIn(customer)));
+                testMysql.awaitLockWait("account_entries", "uk_account_entries_uuid_type");
+                assertThat(payout).isNotDone();
+                release.countDown();
+                ordinary.get(10, TimeUnit.SECONDS);
+                failure = payout.get(10, TimeUnit.SECONDS);
+            } finally {
+                release.countDown();
+            }
+        }
+
+        assertThat(failure.getOutcome()).isEqualTo(ROLLED_BACK);
+        assertThat(failure.getFailureRecordOutcome()).isEqualTo(PayoutExecutionException.FailureRecordOutcome.REJECTED);
+        assertThat(failure.getCause()).isInstanceOfSatisfying(TransferConflictException.class,
+                conflict -> assertThat(conflict.getReason()).isEqualTo(TransferConflictException.Reason.DUPLICATE_UUID));
+        assertThat(masterStatus(observer, claim.payoutId())).isEqualTo("PROCESSING");
+        assertThat(history(observer, claim.payoutId(), claim.tranUuid()))
+                .extracting(row -> row.get("tran_status")).containsExactly("PROCESSING");
+
+        when(payoutClock.instant()).thenReturn(RECEPTION.plusSeconds(601));
+        var reconciliation = service.recheckPayout(customer, claim.payoutId(), claim.tranUuid());
+        assertThat(reconciliation.outcome()).isEqualTo(PayoutReconciliationResult.Outcome.REVIEW_REQUIRED);
+        assertThat(reconciliation.reason()).isEqualTo(PayoutReconciliationResult.Reason.PAYMENT_EVIDENCE);
+        assertThat(history(observer, claim.payoutId(), claim.tranUuid()))
+                .extracting(row -> row.get("tran_status")).containsExactly("PROCESSING", "REVIEW_REQUIRED");
+        assertThat(balance(observer, debit)).isEqualTo(10_000);
+        assertThat(balance(observer, credit)).isEqualTo(500);
+        assertThat(accountVersion(observer, debit)).isZero();
+        assertThat(accountVersion(observer, credit)).isZero();
+        assertThat(balance(observer, ordinaryDebit)).isEqualTo(975);
+        assertThat(balance(observer, ordinaryCredit)).isEqualTo(425);
+        assertThat(accountVersion(observer, ordinaryDebit)).isOne();
+        assertThat(accountVersion(observer, ordinaryCredit)).isOne();
+        assertThat(observer.queryForList("""
+                SELECT account_no, tran_type, tran_amount FROM account_entries
+                WHERE tran_uuid = UUID_TO_BIN(?) ORDER BY tran_type DESC
+                """, claim.tranUuid().toString())).containsExactly(
+                Map.of("account_no", ordinaryDebit, "tran_type", "DEBIT", "tran_amount", -25L),
+                Map.of("account_no", ordinaryCredit, "tran_type", "CREDIT", "tran_amount", 25L));
+        verify(transfers, times(2)).transfer(any());
+    }
+
+    /**
+     * UUID뿐 아니라 계좌, 소유자, 금액, 거래일이 모두 일치하는 일반 이체를 먼저 커밋한다.
+     * 지급 완료 이력이 없는 경우 TX4는 일치하는 원장 쌍을 지급 성공으로 판정하지 않아야 한다.
+     */
+    @Test
+    void matchingOrdinaryLedgerPairDoesNotProvePayoutCompletion() {
+        var claim = claimOnly(customer);
+        var command = new TransferCommand(debit, credit, AMOUNT, claim.tranUuid(), BUSINESS_DATE);
+        transfers.transfer(command);
+        assertEntries(observer, claim.tranUuid(), credit);
+        doReturn(claim).when(claims).claim(any(PayoutClaimAttempt.class));
+
+        var failure = assertThrows(PayoutExecutionException.class, () -> service.requestCheckIn(customer));
+        assertThat(failure.getOutcome()).isEqualTo(ROLLED_BACK);
+        assertThat(failure.getFailureRecordOutcome()).isEqualTo(PayoutExecutionException.FailureRecordOutcome.REJECTED);
+        assertThat(failure.getCause()).isInstanceOfSatisfying(TransferConflictException.class,
+                conflict -> assertThat(conflict.getReason()).isEqualTo(TransferConflictException.Reason.DUPLICATE_UUID));
+        assertThat(masterStatus(observer, claim.payoutId())).isEqualTo("PROCESSING");
+
+        when(payoutClock.instant()).thenReturn(RECEPTION.plusSeconds(601));
+        var result = service.recheckPayout(customer, claim.payoutId(), claim.tranUuid());
+        assertThat(result.outcome()).isEqualTo(PayoutReconciliationResult.Outcome.REVIEW_REQUIRED);
+        assertThat(result.reason()).isEqualTo(PayoutReconciliationResult.Reason.PAYMENT_EVIDENCE);
+        assertThat(masterStatus(observer, claim.payoutId())).isEqualTo("REVIEW_REQUIRED");
+        assertThat(history(observer, claim.payoutId(), claim.tranUuid()))
+                .extracting(row -> row.get("tran_status")).containsExactly("PROCESSING", "REVIEW_REQUIRED");
+        assertEntries(observer, claim.tranUuid(), credit);
+        assertThat(balance(observer, debit)).isEqualTo(9_900);
+        assertThat(balance(observer, credit)).isEqualTo(600);
+        assertThat(accountVersion(observer, debit)).isOne();
+        assertThat(accountVersion(observer, credit)).isOne();
+        verify(transfers, times(2)).transfer(command);
     }
 
     /**

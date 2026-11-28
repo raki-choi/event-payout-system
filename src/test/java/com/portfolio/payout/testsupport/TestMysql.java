@@ -3,6 +3,7 @@ package com.portfolio.payout.testsupport;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Properties;
@@ -10,6 +11,7 @@ import java.util.Set;
 
 import javax.sql.DataSource;
 
+import org.awaitility.Awaitility;
 import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -54,6 +56,21 @@ public final class TestMysql {
 
     public JdbcTemplate performanceJdbc() {
         return new JdbcTemplate(source(PORT, true));
+    }
+
+    /** 대기하는 실제 InnoDB 인덱스 레코드를 별도 관측 연결에서 확인한다. */
+    public void awaitLockWait(String table, String index) {
+        var performance = performanceJdbc();
+        Awaitility.await(table + "." + index + " InnoDB 잠금 대기")
+                .pollInterval(Duration.ofMillis(25)).atMost(Duration.ofSeconds(5)).until(() ->
+                        performance.queryForObject("""
+                                SELECT COUNT(*)
+                                FROM performance_schema.data_lock_waits waits
+                                JOIN performance_schema.data_locks locks
+                                    ON locks.ENGINE = waits.ENGINE
+                                    AND locks.ENGINE_LOCK_ID = waits.REQUESTING_ENGINE_LOCK_ID
+                                WHERE locks.OBJECT_SCHEMA = ? AND locks.OBJECT_NAME = ? AND locks.INDEX_NAME = ?
+                                """, Long.class, SCHEMA, table, index) > 0);
     }
 
     DataSource source(int port, boolean observer) {

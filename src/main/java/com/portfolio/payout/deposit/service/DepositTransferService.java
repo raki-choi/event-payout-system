@@ -6,6 +6,8 @@ import com.portfolio.payout.deposit.domain.AccountEntry;
 import com.portfolio.payout.deposit.repository.AccountRepository;
 import com.portfolio.payout.deposit.repository.AccountEntryRepository;
 
+import org.hibernate.exception.ConstraintViolationException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -17,6 +19,8 @@ import java.util.*;
 
 @Service
 public class DepositTransferService {
+
+    private static final int MYSQL_DUPLICATE_KEY = 1062;
 
     private final AccountRepository accountRepository;
     private final AccountEntryRepository entryRepository;
@@ -91,9 +95,7 @@ public class DepositTransferService {
     // 금융거래 UUID 중복 확인
     private void validateDuplicateTransaction(UUID tranUuid) {
         if (entryRepository.existsByTranUuid(tranUuid)) {
-            throw new IllegalStateException(
-                    "이미 처리된 거래번호입니다."
-            );
+            throw new TransferConflictException(TransferConflictException.Reason.DUPLICATE_UUID, null);
         }
     }
 
@@ -135,9 +137,29 @@ public class DepositTransferService {
                 now
         );
 
-        entryRepository.saveAllAndFlush(
-                List.of(debit, credit)
-        );
+        try {
+            entryRepository.saveAllAndFlush(List.of(debit, credit));
+        } catch (DataIntegrityViolationException failure) {
+            throw classifyLedgerConflict(failure);
+        }
+    }
+
+    private RuntimeException classifyLedgerConflict(DataIntegrityViolationException failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof ConstraintViolationException violation
+                    && violation.getErrorCode() == MYSQL_DUPLICATE_KEY) {
+                var key = violation.getConstraintName();
+                if ("uk_account_entries_uuid_type".equals(key)
+                        || "account_entries.uk_account_entries_uuid_type".equals(key)) {
+                    return new TransferConflictException(TransferConflictException.Reason.DUPLICATE_UUID, failure);
+                }
+                if ("idx_account_entries_01".equals(key)
+                        || "account_entries.idx_account_entries_01".equals(key)) {
+                    return new TransferConflictException(TransferConflictException.Reason.DUPLICATE_ACCOUNT_SEQUENCE, failure);
+                }
+            }
+        }
+        return failure;
     }
 
     // 계좌별·거래일자별 다음 순번 조회
