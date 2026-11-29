@@ -95,7 +95,7 @@ public final class TestMysql {
         };
     }
 
-    private static String jdbcUrl(int port, boolean observer) {
+    static String jdbcUrl(int port, boolean observer) {
         return "jdbc:mysql://" + HOST + ":" + port + "/" + (observer ? GUARD_SCHEMA : SCHEMA)
                 + "?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"
                 + "&sslMode=DISABLED&allowPublicKeyRetrieval=true&useCompression=false&useServerPrepStmts=false"

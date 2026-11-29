@@ -1858,11 +1858,7 @@ class PayoutReconciliationIntegrationTest {
 
     private void insertEntry(UUID attemptUuid, String accountNo, String owner, String type, long amount,
                              LocalDate date, int sequence) {
-        observer.update("""
-                INSERT INTO account_entries (account_no, tran_date, tran_seq, tran_type, tran_amount,
-                    customer_no, tran_uuid, created_datetime, updated_datetime)
-                VALUES (?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
-                """, accountNo, date, sequence, type, amount, owner, binary(attemptUuid));
+        fixtures.insertSyntheticEntry(accountNo, date, sequence, type, amount, owner, attemptUuid);
     }
 
     private void insertAccount(String account, String owner, long balance) {

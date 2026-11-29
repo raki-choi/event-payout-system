@@ -1459,11 +1459,6 @@ class PayoutFailureIntegrationTest {
     }
 
     private void insertEntry(PayoutClaimResult claim, String account, String owner, String type, long amount) {
-        jdbc.update("""
-                INSERT INTO account_entries (
-                    account_no, tran_date, tran_seq, tran_type, tran_amount, customer_no, tran_uuid,
-                    created_datetime, updated_datetime
-                ) VALUES (?, ?, 1, ?, ?, ?, UUID_TO_BIN(?), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
-                """, account, claim.tranDate(), type, amount, owner, claim.tranUuid().toString());
+        fixtures.insertSyntheticEntry(account, claim.tranDate(), 1, type, amount, owner, claim.tranUuid());
     }
 }

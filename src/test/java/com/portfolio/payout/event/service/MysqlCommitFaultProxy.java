@@ -14,7 +14,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** 로컬 테스트 연결의 COMMIT 요청·응답 또는 NOWAIT 실패 직후 ROLLBACK 전송에 TCP 장애를 주입한다. */
-final class MysqlCommitFaultProxy implements AutoCloseable {
+public final class MysqlCommitFaultProxy implements AutoCloseable {
 
     enum Mode { BEFORE_COMMIT, DROP_COMMIT_RESPONSE, WITHHOLD_COMMIT_RESPONSE }
 
@@ -22,12 +22,12 @@ final class MysqlCommitFaultProxy implements AutoCloseable {
     private final AtomicReference<Fault> pending = new AtomicReference<>();
     private final AtomicReference<RollbackFault> pendingRollback = new AtomicReference<>();
 
-    MysqlCommitFaultProxy(String host, int port) throws IOException {
+    public MysqlCommitFaultProxy(String host, int port) throws IOException {
         listener = new ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"));
         Thread.startVirtualThread(() -> acceptConnections(host, port));
     }
 
-    int port() {
+    public int port() {
         return listener.getLocalPort();
     }
 
