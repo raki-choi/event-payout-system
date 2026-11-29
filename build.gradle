@@ -34,7 +34,11 @@ dependencies {
 tasks.named('test') {
 	// The database and its connection settings can change between runs.
 	outputs.upToDateWhen { false }
-	useJUnitPlatform()
+	useJUnitPlatform {
+		if (!providers.environmentVariable('PAYOUT_TEST_CONTROL_PORT').isPresent()) {
+			excludeTags 'physical-mysql-control'
+		}
+	}
 	systemProperty 'user.timezone', 'UTC'
 }
 
