@@ -30,8 +30,9 @@ public final class TestMysql {
     private static final List<String> OBSERVED_TABLES = List.of("data_lock_waits", "data_locks", "threads",
             "events_statements_history", "events_errors_summary_global_by_error");
 
-    private static final Set<String> EVIDENCE_GROUPS = Set.of("n01", "n02", "tx2", "tx3", "tx4", "probea", "probeb");
+    private static final Set<String> EVIDENCE_GROUPS = Set.of("ordinary", "transfer", "tx1", "tx2", "tx3", "tx4", "safety", "probea", "probeb");
 
+    private final Target bootstrap;
     private final Target application;
     private final Target observer;
     private final String serverUuid;
@@ -44,22 +45,19 @@ public final class TestMysql {
             throw new IllegalStateException("테스트 앱과 관측 계정의 비밀번호를 분리해야 합니다.");
         }
 
-        var ordinary = new Target(SCHEMA, APP, appPassword, GUARD_SCHEMA, token, false);
+        bootstrap = new Target(SCHEMA, APP, appPassword, GUARD_SCHEMA, token, false);
         observer = new Target(GUARD_SCHEMA, OBSERVER, observerPassword, GUARD_SCHEMA, token, true);
-        String group = environment.getProperty("payout.test.evidence-group");
-        application = group == null ? ordinary : evidenceTarget(environment, group, appPassword, observerPassword);
-
-        try (var direct = DriverManager.getConnection(jdbcUrl(PORT, ordinary.schema()), APP, appPassword)) {
-            serverUuid = verify(direct, ordinary, null);
+        try (var direct = DriverManager.getConnection(jdbcUrl(PORT, bootstrap.schema()), APP, appPassword)) {
+            serverUuid = verify(direct, bootstrap, null);
         }
-        if (group != null) {
-            String expectedUuid = environment.getRequiredProperty("PAYOUT_TEST_EVIDENCE_SERVER_UUID");
-            if (!serverUuid.equals(expectedUuid)) {
-                throw invalidTarget("증거 보존 실행의 서버 UUID 불일치");
-            }
-            try (var verified = source(PORT, false).getConnection()) {
-                // Flyway 및 풀 초기화 전에 실제 증거 스키마와 최소 권한을 검증한다.
-            }
+        String expectedUuid = environment.getRequiredProperty("PAYOUT_TEST_EVIDENCE_SERVER_UUID");
+        if (!serverUuid.equals(expectedUuid)) {
+            throw invalidTarget("증거 보존 실행의 서버 UUID 불일치");
+        }
+        String group = environment.getProperty("payout.test.evidence-group", "ordinary");
+        application = evidenceTarget(environment, group, appPassword, observerPassword);
+        try (var verified = source(PORT, false).getConnection()) {
+            // Flyway 및 풀 초기화 전에 실행 스키마와 최소 권한을 검증한다.
         }
         try (var verified = source(PORT, true).getConnection()) {
             // 관측 연결은 기존 테스트 전용 서버와 관측 권한을 사용한다.
@@ -75,7 +73,7 @@ public final class TestMysql {
         if (run == null || !run.matches("[a-f0-9]{12}")) {
             throw new IllegalStateException("증거 보존 시험에는 신규 검수 실행 ID가 필요합니다.");
         }
-        String password = requiredHex(environment, "PAYOUT_TEST_EVIDENCE_APP_PASSWORD");
+        String password = requiredHex(environment, "PAYOUT_TEST_EVIDENCE_PASSWORD_" + group.toUpperCase(java.util.Locale.ROOT));
         if (password.equals(appPassword) || password.equals(observerPassword)) {
             throw new IllegalStateException("증거 보존 계정에는 별도의 테스트 자격을 사용해야 합니다.");
         }
@@ -86,6 +84,10 @@ public final class TestMysql {
 
     public String schema() {
         return application.schema();
+    }
+
+    String guardSchema() {
+        return application.guardSchema();
     }
 
     public JdbcTemplate directJdbc() {
@@ -112,7 +114,15 @@ public final class TestMysql {
     }
 
     DataSource source(int port, boolean observe) {
-        var target = observe ? observer : application;
+        return source(port, observe ? observer : application);
+    }
+
+    /** The physical proxy comparison uses the matching bootstrap schema on both servers. */
+    DataSource bootstrapSource(int port) {
+        return source(port, bootstrap);
+    }
+
+    private DataSource source(int port, Target target) {
         return new DriverManagerDataSource(jdbcUrl(port, target.schema()), target.username(), target.password()) {
             @Override
             protected Connection getConnectionFromDriver(Properties properties) throws SQLException {

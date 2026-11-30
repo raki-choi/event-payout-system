@@ -8,7 +8,6 @@ import com.portfolio.payout.testsupport.IsolatedMysqlTest;
 import com.portfolio.payout.testsupport.TestMysql;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -16,6 +15,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
@@ -43,6 +43,7 @@ import static org.mockito.Mockito.doAnswer;
  */
 @IsolatedMysqlTest
 @SpringBootTest
+@TestPropertySource(properties = "payout.test.evidence-group=transfer")
 class DepositTransferServiceIntegrationTest {
 
     private static final LocalDate TRAN_DATE =
@@ -105,7 +106,6 @@ class DepositTransferServiceIntegrationTest {
 
             insertAccount(fromAccountNo, 100_000L);
             insertAccount(toAccountNo, 50_000L);
-            return new CommittedFixtures.Owner(customerNo);
         });
     }
 
@@ -131,14 +131,6 @@ class DepositTransferServiceIntegrationTest {
                 Date.valueOf(TRAN_DATE),
                 balance
         );
-        fixtures.accountInserted(accountNo);
-    }
-
-    @AfterEach
-    void tearDown() {
-        if (fixtures != null) {
-            fixtures.clean();
-        }
     }
 
     private TransferCommand command(
@@ -795,7 +787,6 @@ class DepositTransferServiceIntegrationTest {
         assertThat(entryCount()).isZero();
     }
 
-
     /**
      * <p><strong>목적</strong> 출금계좌의 비관적 행 잠금이 같은 계좌의 이체 완료를 지연시키는지 확인한다.</p>
      * <p><strong>검증 배경</strong> 잠금이 유지되는 동안 다른 거래가 잔액을 확정하면 갱신 손실이 발생할 수 있다.</p>
@@ -910,7 +901,6 @@ class DepositTransferServiceIntegrationTest {
         }
     }
 
-
     /**
      * <p><strong>목적</strong> 같은 두 계좌로 몰리는 동시 이체에서 잔액과 계좌별 순번의 정합성을 확인한다.</p>
      * <p><strong>검증 배경</strong> 공통 계좌 행에 여러 요청이 접근해도 잔액과 동일 일자의 순번이 서로 덮어쓰이지 않아야 한다.</p>
@@ -987,7 +977,6 @@ class DepositTransferServiceIntegrationTest {
             executor.shutdownNow();
         }
     }
-
 
     /**
      * <p><strong>목적</strong> 실제 MySQL의 역순 잠금 교착 상태를 오류 코드 1213으로 식별한다.</p>

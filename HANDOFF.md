@@ -22,60 +22,9 @@
 
 ## 1단계 격리 MySQL에서 통합 테스트 실행
 
-개발 환경은 `compose.yaml`의 `127.0.0.1:3307`을 사용한다. DB 통합 테스트는 별도 Compose 프로젝트 `event-payout-test`의 `127.0.0.1:3308`과 `event_payout_test` 스키마를 사용한다. 두 Compose 파일은 공식 MySQL 8.4.13.1 이미지의 같은 OCI index digest에 고정되어 있다. 2026-11-28 Linux amd64 검증에서는 빈 테스트 DB에 V1~V7이 적용됐다. 8.4.13.0의 테스트 볼륨을 8.4.13.1로 기동한 뒤 완료 지급, 양쪽 계좌 잔액, 거래원장, 지급 이력, Flyway 이력이 동일했고 기존 244건과 추가 8건이 모두 통과했다.
+개발 환경은 `127.0.0.1:3307`, 검수 전용 환경은 `127.0.0.1:3308`을 사용한다. 단계별 실행은 [README의 격리 통합 테스트](README.md#격리-통합-테스트)와 [Phase 6-5 실행](#phase-6-5-증거-보존형-시험-실행)을 따른다. Java 21, Python 3.11 이상, 고정 MySQL 8.4.13.1 이미지 및 검수 전용 자격·표식이 필요하다.
 
-Java 21 JDK와 Docker Compose를 준비한다. 비밀번호와 인스턴스 표식은 각각 별도의 64자리 소문자 16진수로 생성한다. `.env.test`는 최초 생성 후 보관하고 테스트 컨테이너와 Gradle에 함께 전달한다.
-
-Linux/macOS:
-
-```bash
-if [ ! -f .env.test ]; then
-    (
-        umask 077
-        for key in PAYOUT_TEST_MYSQL_ROOT_PASSWORD PAYOUT_TEST_APP_PASSWORD \
-                   PAYOUT_TEST_OBSERVER_PASSWORD PAYOUT_TEST_INSTANCE_TOKEN; do
-            printf '%s=%s\n' "$key" "$(openssl rand -hex 32)"
-        done > .env.test
-    )
-fi
-set -a
-. ./.env.test
-set +a
-docker compose --env-file .env.test -f compose.test.yaml up -d --wait
-bash gradlew test --tests '*TestIsolationIntegrationTest'
-```
-
-Windows PowerShell:
-
-```powershell
-if (-not (Test-Path .env.test)) {
-    $keys = 'PAYOUT_TEST_MYSQL_ROOT_PASSWORD', 'PAYOUT_TEST_APP_PASSWORD',
-            'PAYOUT_TEST_OBSERVER_PASSWORD', 'PAYOUT_TEST_INSTANCE_TOKEN'
-    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-    try {
-        $keys | ForEach-Object {
-            $key = $_
-            $bytes = New-Object byte[] 32
-            $rng.GetBytes($bytes)
-            "$key=$(-join ($bytes | ForEach-Object { $_.ToString('x2') }))"
-        } | Set-Content -Encoding ascii .env.test
-    } finally {
-        $rng.Dispose()
-    }
-}
-Get-Content .env.test | ForEach-Object {
-    $key, $value = $_ -split '=', 2
-    [Environment]::SetEnvironmentVariable($key, $value, 'Process')
-}
-docker compose --env-file .env.test -f compose.test.yaml up -d --wait
-.\gradlew.bat test --tests '*TestIsolationIntegrationTest'
-```
-
-- 위 실행은 일반 테스트 DB의 접속·소유권 확인이다. 전체 회귀와 증거 보존 시험은 이 문서의 Phase 6-3 N03·N04 절차를 사용한다.
-- 계정과 표식은 테스트 볼륨 최초 초기화 시 등록된다. 같은 볼륨을 다시 쓸 때는 처음에 사용한 `.env.test`를 사용한다. 테스트 종료 후 볼륨을 보존하며 멈추려면 동일한 Compose 명령의 `up -d --wait`를 `stop`으로 바꾼다.
-- 자동 Flyway 및 모든 JDBC 통합 테스트는 테스트 전용 앱 계정으로 접속한다. `test` 프로파일, 전용 주소·스키마·계정, 인스턴스 표식, 서버 UUID와 실제 grants를 확인한다. TX4의 TCP 프록시는 검증된 서버로만 전달하며 별도 관측 계정으로 NOWAIT 증거를 읽는다.
-- Setup을 커밋한 경우에만 소유 고객·계좌 및 이벤트 상품의 FK로 확인한 행을 같은 정리 트랜잭션에서 삭제한다. setup 결과를 확인하지 못하면 정리를 건너뛰고, 정리 중 FK 등 오류가 발생하면 전체를 롤백한다.
-- 기존 개발 컨테이너의 이미지 전환은 백업·복원 가능성 확인과 사용자 승인 이후 별도로 수행한다.
+과거 2026-11-28 Linux amd64 검증에서는 빈 테스트 환경에 Flyway V1~V7이 적용됐다. 8.4.13.0 테스트 볼륨을 8.4.13.1로 기동한 뒤 완료 지급, 양쪽 잔액, 원장, 지급 이력 및 Flyway 이력이 동일했고 해당 형상의 244건과 신규 8건이 통과했다.
 
 ## Phase 2 계좌 버전 보호
 
@@ -170,6 +119,8 @@ V9의 복합 UNIQUE는 일반 이체와 지급 TX2가 공유하는 계좌원장�
 
 ## Phase 6-1 검증 및 인수인계
 
+이 절은 과거 검수 기록이다. 현재 명령은 Phase 6-5 절을 따른다.
+
 기준 SHA는 `0ca7c5a1b96567ca7551bbf30e15447e26b93b24`, 작업 브랜치는 `fix/fixture-cleanup-integrity`입니다. Fixture 정리는 REPEATABLE READ의 새 트랜잭션에서 지급 마스터와 계좌번호 오름차순 계좌 잠금을 잡고, 잠금 읽기로 원장 쌍 및 지급 UUID 역참조를 확인합니다. 기존 FK에 걸리는 의존 관계도 해당 정리 트랜잭션 전체의 실패로 이어집니다. 범위를 확정할 수 없는 경우에는 진단 메시지와 SQL 예외를 호출자에게 전달합니다.
 
 - `FixtureCleanupIntegrationTest`가 교차 fixture 정리 거부, 정상 소유 원장 정리, 미등록 불완전 원장, 외부 지급 UUID 참조, 실제 이체와 정리의 두 경합 순서를 검증합니다. 시험이 직접 만든 교차 데이터는 소유한 계좌와 UUID를 확인해 한 트랜잭션에서 후처리합니다.
@@ -195,6 +146,8 @@ Phase 6-1 실제 검증 결과는 전체 278건(기존 271건, 신규 7건), 별
 2026-11-30 KST 자체 검증에서 기존 278개 실행 사례와 신규 44개가 모두 통과했다. 별도 영향 범위는 기존 23개와 신규 44개로 총 67개다. 두 실행 모두 실패·오류·건너뜀은 각각 0개다. 전체 회귀는 MySQL 8.4.13.1 물리 대조 프록시를 포함했다. 원시 증거와 검수 패치는 /workspace/work/event-payout-phase6-3에 보존했다.
 
 ## Phase 6-3 N03·N04 추가 보완
+
+이 절은 과거 검수 기록이다. 아래의 정리·종료 정책과 시험명은 당시 형상에만 해당한다.
 
 N03은 정리 대상 밖 지급의 이력에 기록된 고객번호와 상품 ID를 각각 검사한다. V7 이력에 두 키의 FK나 인덱스가 없으므로 REPEATABLE READ에서 이력 PRIMARY 인덱스 전체를 잠금 읽기한다. 정리 시작 전에 진행 중인 외부 이력 UPDATE의 커밋을 기다려 최신 참조를 검사하며, 최초 DELETE 직전 시작한 외부 INSERT는 다음 키 잠금에 대기한다. 이 잠금은 정리 트랜잭션 종료까지 유지된다. 시험이 종료된 fixture에는 추가 쓰기를 하지 않는다. 다른 이력 작업과의 교착 또는 타임아웃은 정리 실패와 전체 롤백으로 전파된다.
 
@@ -224,3 +177,20 @@ Python 3.11 이상과 Docker Compose 환경에서 새 주 인스턴스 및 V7 �
 실행 도구는 일반 인스턴스 표식과 UUID를 검사한 뒤 새 스키마만 생성한다. 출력 경로에 실행 ID·서버·스키마 목록, 실제 관련 행 SQL 덤프, Gradle 로그, JUnit XML 및 SHA-256을 보존한다. Gradle이 정상 종료하고 증거 무결성과 그룹 연결 0개를 확인한 경우, 해당 실행 계정을 잠그고 이 실행의 스키마와 계정만 종료한다. Gradle 실패·중단·소유권 또는 저장 검증 실패 시 생성한 증거 스키마를 보존한다. 일반 DB나 이전 검수 볼륨은 이 작업의 종료 대상에서 제외한다.
 
 2026-11-30 KST에 전체 332건(기존 322건, 신규 10건)과 별도 영향 범위 77건(기존 67건, 신규 10건)을 통과했다. 두 실행 모두 실패·오류·건너뜀 0건이며 실제 물리 프록시를 실행했다. 일반 DB에는 실행 전후 금융 행과 전역 조회 결과가 모두 0건이었다. 실패 수명 시험에서 의도적인 물리 포트 오류 후 증거 스키마와 덤프를 보존했고, 같은 일반 DB로 새 스키마를 만들어 영향 범위를 다시 통과했다. 증거는 /workspace/work/event-payout-phase6-3/n03-n04에 둔다.
+
+
+## Phase 6-5 증거 보존형 시험 실행
+
+새 실행마다 `ordinary`(롤백 기반 Repository 및 기본 연결), `transfer`, `tx1`–`tx4`, `safety`, `probea`, `probeb` 스키마와 서로 다른 전용 계정을 구성한다. 업무용 실제 커밋은 해당 클래스 그룹에 남는다. 각 시험의 고객·계좌·상품·UUID가 분리되며 보존 행을 다음 실행의 데이터로 재사용하지 않는다. 실제 물리 프록시 검증은 두 서버의 공통 부트스트랩 계정과 표식을 확인하고 독립 UUID를 비교한다.
+
+새 검수용 Compose 프로젝트와 전용 Volume에서 주 인스턴스를 시작한다. 전체 회귀에는 같은 고정 이미지로 별도 프로젝트·Volume의 물리 대조 인스턴스를 시작한다. 예를 들어 대조용 포트 override 파일에서 `services.mysql-test.ports`에 `!override ["127.0.0.1:3318:3306"]`을 지정한다. 두 인스턴스에 같은 검수 전용 부트스트랩 자격과 표식을 적용한다. [Phase 6-1에 기록한 대조 데이터 준비](#phase-6-1-검증-및-인수인계)처럼 별도 서버의 UUID를 확인하고 대조 스키마에 Flyway V1–V7과 양성 계좌·원장을 준비한다. 대조용 준비 코드는 Phase 6-4 및 Phase 6-5 검수 증거의 `SeedProxyControl.java`를 참조한다.
+
+```bash
+export PAYOUT_TEST_CONTROL_PORT=3318
+primary=$(docker compose --env-file .env.test -f compose.test.yaml ps -q mysql-test)
+python3 docker/test-mysql/run-evidence-tests.py --container "$primary" --output /절대경로/검수/full
+```
+
+영향 범위를 재실행하려면 새 출력 경로를 지정하고 끝에 `-- --tests '*EvidenceMysqlIsolationIntegrationTest' --tests '*PhysicalMysqlProxyIntegrationTest'`처럼 필터를 전달한다. 필터를 생략한 전체 실행에는 물리 대조 포트가 필요하다. JUnit XML, 메서드·매개변수 호출 ID, 로그와 스키마별 SQL 덤프를 외부 경로에 저장한다. `lifecycle.json`은 실행 결과와 증거 저장 여부를 따로 기록한다. Gradle의 0 종료와 별개로 실패·오류·건너뜀 및 필수 ID의 누락·중복을 판정한다.
+
+성공·실패·오류·건너뜀·중단 이후에도 커밋된 행과 신규 스키마·계정이 보존된다. 접속 대상과 소유권이 맞지 않거나, 연결 종료와 증거 저장을 확인하지 못하면 해당 상태를 기록한다. 이전 검수 및 개발 DB와 Volume의 수명은 별개다. 독립 재검수 이전까지 Quality Gate는 HOLD다.

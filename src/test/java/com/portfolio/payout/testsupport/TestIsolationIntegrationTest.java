@@ -10,7 +10,8 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
-import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.DataAccessException;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.env.MockEnvironment;
@@ -18,9 +19,10 @@ import org.springframework.mock.env.MockEnvironment;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** MySQL 테스트 연결 차단과 커밋된 fixture의 정리 범위를 실제 DB에서 검증한다. */
+/** MySQL 테스트 연결 차단과 커밋된 fixture의 격리를 실제 DB에서 검증한다. */
 @IsolatedMysqlTest
 @SpringBootTest
+@TestPropertySource(properties = "payout.test.evidence-group=safety")
 class TestIsolationIntegrationTest {
 
     @Autowired TestMysql mysql;
@@ -81,10 +83,10 @@ class TestIsolationIntegrationTest {
         assertThatThrownBy(() -> app.queryForObject("SELECT COUNT(*) FROM performance_schema.threads", Long.class))
                 .rootCause().isInstanceOfSatisfying(SQLException.class,
                         failure -> assertThat(failure.getErrorCode()).isEqualTo(1142));
-        assertThatThrownBy(() -> observer.queryForObject("SELECT COUNT(*) FROM event_payout_test.accounts", Long.class))
+        assertThatThrownBy(() -> observer.queryForObject("SELECT COUNT(*) FROM " + mysql.schema() + ".accounts", Long.class))
                 .rootCause().isInstanceOfSatisfying(SQLException.class,
                         failure -> assertThat(failure.getErrorCode()).isEqualTo(1142));
-        assertThatThrownBy(() -> app.update("UPDATE event_payout_test_guard.instance_identity SET token = token"))
+        assertThatThrownBy(() -> app.update("UPDATE " + mysql.guardSchema() + ".instance_identity SET token = token"))
                 .rootCause().isInstanceOfSatisfying(SQLException.class,
                         failure -> assertThat(failure.getErrorCode()).isEqualTo(1142));
     }
@@ -101,89 +103,67 @@ class TestIsolationIntegrationTest {
         var retained = new CommittedFixtures(jdbc);
         var incomplete = new CommittedFixtures(jdbc);
         createCustomerAndAccount(jdbc, retained, existing, 600);
-        try {
-            assertThatThrownBy(() -> incomplete.create(() -> {
-                insertCustomerAndAccount(jdbc, incomplete, attempted, 100);
-                insertCustomer(jdbc, existing);
-                return new CommittedFixtures.Owner(attempted);
-            })).isInstanceOf(DuplicateKeyException.class);
-            incomplete.clean();
-            assertThat(accountCount(jdbc, attempted)).isZero();
-            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customers WHERE customer_no = ?",
-                    Long.class, attempted)).isZero();
-            assertThat(balance(jdbc, existing)).isEqualTo(600);
-        } finally {
-            retained.clean();
-        }
+        assertThatThrownBy(() -> incomplete.create(() -> {
+            insertCustomerAndAccount(jdbc, attempted, 100);
+            insertCustomer(jdbc, existing);
+        })).isInstanceOf(DuplicateKeyException.class);
+        assertThat(accountCount(jdbc, attempted)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customers WHERE customer_no = ?",
+                Long.class, attempted)).isZero();
+        assertThat(balance(jdbc, existing)).isEqualTo(600);
     }
 
-    /**
-     * 별도 스레드에서 커밋된 대조군이 있는 상태로 다른 시험 본문이 실패한다.
-     * 정리 후 실패 fixture의 고객·계좌만 없어져야 하며, 다른 시험의 잔액이 그대로 유지돼야 한다.
-     */
+    /** 실패한 시험의 확정 행을 보존하고 동시에 실행하는 다른 스키마의 행과 권한을 보호한다. */
     @Test
-    void failingTestCleansOnlyItsOwnCommittedRowsWhilePeerIsRunning() throws Exception {
+    void failingTestPreservesCommittedRowsWhilePeerIsRunning() throws Exception {
         var jdbc = mysql.directJdbc();
-        var peerKey = key();
-        var failedKey = key();
+        var peerEnvironment = new MockEnvironment().withProperty("payout.test.evidence-group", "probea");
+        for (var key : new String[] {"PAYOUT_TEST_INSTANCE_TOKEN", "PAYOUT_TEST_APP_PASSWORD",
+                "PAYOUT_TEST_OBSERVER_PASSWORD", "PAYOUT_TEST_EVIDENCE_SERVER_UUID", "PAYOUT_TEST_EVIDENCE_RUN_ID",
+                "PAYOUT_TEST_EVIDENCE_PASSWORD_PROBEA", "PAYOUT_TEST_EVIDENCE_TOKEN"}) {
+            peerEnvironment.setProperty(key, System.getenv(key));
+        }
+        var peerMysql = new TestMysql(peerEnvironment);
+        var peerJdbc = peerMysql.directJdbc();
+        assertThatThrownBy(() -> {
+            try (var unexpected = java.sql.DriverManager.getConnection(
+                    "jdbc:mysql://" + TestMysql.HOST + ":" + TestMysql.PORT + "/" + mysql.schema(),
+                    "payout_ev_" + System.getenv("PAYOUT_TEST_EVIDENCE_RUN_ID") + "_safety",
+                    System.getenv("PAYOUT_TEST_EVIDENCE_PASSWORD_PROBEA"))) {
+                assertThat(unexpected.isClosed()).isFalse();
+            }
+        }).isInstanceOfSatisfying(SQLException.class,
+                failure -> assertThat(failure.getErrorCode()).isEqualTo(1045));
+        assertThat(peerMysql.schema()).isNotEqualTo(mysql.schema());
+        var sharedKey = key();
         var ready = new CountDownLatch(1);
         var finished = new CountDownLatch(1);
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             var peer = executor.submit(() -> {
-                var fixture = new CommittedFixtures(jdbc);
-                createCustomerAndAccount(jdbc, fixture, peerKey, 500);
-                try {
-                    ready.countDown();
-                    assertThat(finished.await(10, TimeUnit.SECONDS)).isTrue();
-                    assertThat(balance(jdbc, peerKey)).isEqualTo(500);
-                    return true;
-                } finally {
-                    fixture.clean();
-                }
+                createCustomerAndAccount(peerJdbc, new CommittedFixtures(peerJdbc), sharedKey, 500);
+                ready.countDown();
+                assertThat(finished.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(balance(peerJdbc, sharedKey)).isEqualTo(500);
+                return null;
             });
             try {
                 assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(accountCount(jdbc, sharedKey)).isZero();
                 assertThatThrownBy(() -> {
-                    var fixture = new CommittedFixtures(jdbc);
-                    createCustomerAndAccount(jdbc, fixture, failedKey, 100);
-                    try {
-                        throw new IllegalStateException("본문 장애");
-                    } finally {
-                        fixture.clean();
-                    }
+                    createCustomerAndAccount(jdbc, new CommittedFixtures(jdbc), sharedKey, 100);
+                    throw new IllegalStateException("본문 장애");
                 }).hasMessage("본문 장애");
-                assertThat(accountCount(jdbc, failedKey)).isZero();
-                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM customers WHERE customer_no = ?",
-                        Long.class, failedKey)).isZero();
+                assertThat(balance(jdbc, sharedKey)).isEqualTo(100);
+                assertThatThrownBy(() -> jdbc.queryForObject(
+                        "SELECT COUNT(*) FROM " + peerMysql.schema() + ".accounts", Long.class))
+                        .isInstanceOf(DataAccessException.class);
             } finally {
                 finished.countDown();
             }
-            assertThat(peer.get(10, TimeUnit.SECONDS)).isTrue();
-            assertThat(accountCount(jdbc, peerKey)).isZero();
+            peer.get(10, TimeUnit.SECONDS);
         }
-    }
-
-    /**
-     * 정리할 고객에 이 fixture가 등록하지 않은 계좌가 연결된 상황을 검증한다.
-     * 고객 삭제가 실패하면 앞서 정리한 소유 계좌도 롤백되며 외부 계좌는 그대로 남아야 한다.
-     */
-    @Test
-    void cleanupRollsBackWhenAnOutsideRowReferencesAnOwnedCustomer() {
-        var jdbc = mysql.directJdbc();
-        var customer = key();
-        var outside = key();
-        var fixture = new CommittedFixtures(jdbc);
-        createCustomerAndAccount(jdbc, fixture, customer, 600);
-        try {
-            insertAccount(jdbc, outside, customer, 700);
-            assertThatThrownBy(fixture::clean).isInstanceOf(DataIntegrityViolationException.class);
-            assertThat(balance(jdbc, customer)).isEqualTo(600);
-            assertThat(balance(jdbc, outside)).isEqualTo(700);
-        } finally {
-            jdbc.update("DELETE FROM accounts WHERE account_no = ? AND customer_no = ?", outside, customer);
-            fixture.clean();
-        }
-        assertThat(accountCount(jdbc, customer)).isZero();
+        assertThat(balance(jdbc, sharedKey)).isEqualTo(100);
+        assertThat(balance(peerJdbc, sharedKey)).isEqualTo(500);
     }
 
     private static ApplicationContextRunner context() {
@@ -194,17 +174,12 @@ class TestIsolationIntegrationTest {
 
     private static void createCustomerAndAccount(JdbcTemplate jdbc, CommittedFixtures fixture, String key,
                                                  long initialBalance) {
-        fixture.create(() -> {
-            insertCustomerAndAccount(jdbc, fixture, key, initialBalance);
-            return new CommittedFixtures.Owner(key);
-        });
+        fixture.create(() -> insertCustomerAndAccount(jdbc, key, initialBalance));
     }
 
-    private static void insertCustomerAndAccount(JdbcTemplate jdbc, CommittedFixtures fixture, String key,
-                                                 long initialBalance) {
+    private static void insertCustomerAndAccount(JdbcTemplate jdbc, String key, long initialBalance) {
         insertCustomer(jdbc, key);
         insertAccount(jdbc, key, key, initialBalance);
-        fixture.accountInserted(key);
     }
 
     private static void insertAccount(JdbcTemplate jdbc, String account, String customer, long initialBalance) {
