@@ -11,7 +11,6 @@ import com.portfolio.payout.event.repository.EventPayoutHistoryRepository;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import org.awaitility.Awaitility;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -112,8 +111,6 @@ class PayoutFailureIntegrationTest {
     @Autowired TestMysql testMysql;
     private CommittedFixtures fixtures;
     private long productId;
-    // 지급 마스터/이력의 이상 증거는 행 단위 후처리 대신 검수 DB에 보존한다.
-    private boolean retainInjectedEvidence;
 
     @BeforeEach
     void setUp() {
@@ -149,18 +146,10 @@ class PayoutFailureIntegrationTest {
                         payout_cycle, payout_max_amount, created_datetime, updated_datetime
                     ) VALUES (?, ?, 'TX3', '일일캐시', 'ACTIVE', 'DAILY', 500, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
                     """, productId, eventId);
-            return new CommittedFixtures.Owner(List.of(customer, funder), eventId, productId);
         });
         service = PayoutFixtureRequests.forProduct(context, productId);
         when(payoutClock.instant()).thenReturn(RECEPTION);
         when(payoutRandom.nextLong(500L)).thenReturn(99L);
-    }
-
-    @AfterEach
-    void cleanTestFixtures() {
-        if (fixtures != null && !retainInjectedEvidence) {
-            fixtures.cleanAfterSyntheticEntries();
-        }
     }
 
     /**
@@ -236,7 +225,6 @@ class PayoutFailureIntegrationTest {
     @ParameterizedTest
     @ValueSource(strings = {"UUID", "ATTEMPT", "STATUS", "PERIOD"})
     void rejectsStaleUuidOrInconsistentHistory(String defect) {
-        retainInjectedEvidence = true;
         // Given. 진입 자격 검증에 사용할 롤백 증거를 시험 트랜잭션에서 생성하고 데이터를 불일치시킨다.
         var claim = claimOnly();
         var failure = rollbackEvidence(claim);
@@ -270,7 +258,6 @@ class PayoutFailureIntegrationTest {
     @ParameterizedTest
     @ValueSource(strings = {"SEQUENCE", "ATTEMPT", "STATUS"})
     void rejectsMissingOrInvalidInitialHistory(String defect) {
-        retainInjectedEvidence = true;
         // Given. 실제 TX1 이력에 테스트 전용 SQL로 불일치를 만들고 최신 행은 정상으로 유지한다.
         var claim = claimOnly();
         long payoutId = claim.payoutId();
@@ -307,7 +294,6 @@ class PayoutFailureIntegrationTest {
     @ParameterizedTest
     @ValueSource(strings = {"COMPLETED", "FAILED", "REVIEW_REQUIRED"})
     void rejectsPriorTerminalHistoryWithValidLatestProcessing(String terminalStatus) {
-        retainInjectedEvidence = true;
         // Given. 동일 UUID와 attempt_no=1에서 종료 이력 뒤에 PROCESSING이 붙은 원장을 준비한다.
         var claim = claimOnly();
         long payoutId = claim.payoutId();
@@ -658,10 +644,6 @@ class PayoutFailureIntegrationTest {
         @ParameterizedTest
         @ValueSource(strings = {"MISSING_INITIAL", "COMPLETED", "REVIEW_REQUIRED", "UUID", "ATTEMPT", "DEBIT", "CREDIT"})
         void rejectsGappedHistoryWithInvalidRetryEvidence(String defect) {
-            retainInjectedEvidence = switch (defect) {
-                case "DEBIT", "CREDIT" -> false;
-                default -> true;
-            };
             // Given. 테스트용 마스터와 상태 이력을 삽입해 결함을 한 가지씩 만든다.
             var original = failedMasterWithoutHistory();
             long payoutId = original.payoutId();
@@ -784,11 +766,6 @@ class PayoutFailureIntegrationTest {
                 "HISTORY_ATTEMPT", "DEBIT", "CREDIT", "INACTIVE_CUSTOMER", "INACTIVE_PRODUCT", "PAUSED_EVENT",
                 "CREDIT_ACCOUNT", "EVENT_ACCOUNT"})
         void rejectsIneligibleRetryWithoutChangingAnyLedger(String defect) {
-            retainInjectedEvidence = switch (defect) {
-                case "COMPLETED", "PROCESSING", "REVIEW_REQUIRED", "HISTORY_STATUS", "HISTORY_ATTEMPT",
-                     "EVENT_ACCOUNT" -> true;
-                default -> false;
-            };
             // Given. 출력 전 원장 스냅샷을 비교할 수 있도록 결함을 한 가지씩 주입한다.
             var claim = failedClaim();
             long payoutId = claim.payoutId();
@@ -988,7 +965,6 @@ class PayoutFailureIntegrationTest {
             var old = failedClaim();
             var retry = retryClaims.claim(customer, old.payoutId(), old.tranUuid(), FAILURE_TIME, new PayoutClaimWrite());
             if (mixedHistory) {
-                retainInjectedEvidence = true;
                 appendHistory(retry.payoutId(), 2, 1, "PROCESSING", "2026-11-24");
             }
             var claim = mixedHistory ? retry : new PayoutClaimResult(retry.outcome(), retry.payoutId(), retry.tranUuid(),
@@ -1286,7 +1262,6 @@ class PayoutFailureIntegrationTest {
                     created_datetime, updated_datetime
                 ) VALUES (?, ?, '2026-10-01', 'DEPOSIT', 'ACTIVE', 0, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
                 """, account, owner);
-        fixtures.accountInserted(account);
     }
 
     private void lockAccount(String account) {
@@ -1460,7 +1435,6 @@ class PayoutFailureIntegrationTest {
                     created_datetime, updated_datetime
                 ) VALUES (?, ?, '2026-10-01', 'DEPOSIT', 'ACTIVE', ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
                 """, accountNo, owner, balance);
-        fixtures.accountInserted(accountNo);
     }
 
     private void appendHistory(long payoutId, int sequence, int attempt, String status, String period) {
@@ -1481,6 +1455,6 @@ class PayoutFailureIntegrationTest {
     }
 
     private void insertEntry(PayoutClaimResult claim, String account, String owner, String type, long amount) {
-        fixtures.insertSyntheticEntry(claim.payoutId(), account, claim.tranDate(), 1, type, amount, owner, claim.tranUuid());
+        fixtures.insertSyntheticEntry(account, claim.tranDate(), 1, type, amount, owner, claim.tranUuid());
     }
 }

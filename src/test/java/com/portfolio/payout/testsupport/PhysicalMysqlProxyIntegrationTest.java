@@ -36,13 +36,19 @@ class PhysicalMysqlProxyIntegrationTest {
         String password = System.getenv("PAYOUT_TEST_APP_PASSWORD");
         var normal = mysql.directJdbc();
         var control = new JdbcTemplate(new DriverManagerDataSource(url, "payout_test_app", password));
-        String acceptedUuid = serverIdentity(normal);
+        var bootstrap = new JdbcTemplate(mysql.bootstrapSource(TestMysql.PORT));
+        String acceptedUuid = serverIdentity(bootstrap);
+        assertThat(normal.queryForObject("SELECT @@server_uuid", String.class)).isEqualTo(acceptedUuid);
+        assertThat(normal.queryForObject("SELECT DATABASE()", String.class)).isEqualTo(mysql.schema())
+                .isNotEqualTo(TestMysql.SCHEMA);
+        assertThat(normal.queryForList("SELECT version FROM flyway_schema_history WHERE success ORDER BY installed_rank",
+                String.class)).endsWith("9");
         String rejectedUuid = serverIdentity(control);
         assertThat(rejectedUuid).isNotEqualTo(acceptedUuid);
         assertThat(control.queryForList("SHOW GRANTS FOR CURRENT_USER()"))
-                .isEqualTo(normal.queryForList("SHOW GRANTS FOR CURRENT_USER()"));
+                .isEqualTo(bootstrap.queryForList("SHOW GRANTS FOR CURRENT_USER()"));
         assertThat(control.queryForObject("SELECT token FROM event_payout_test_guard.instance_identity", String.class))
-                .isEqualTo(normal.queryForObject("SELECT token FROM event_payout_test_guard.instance_identity", String.class));
+                .isEqualTo(bootstrap.queryForObject("SELECT token FROM event_payout_test_guard.instance_identity", String.class));
         assertThat(control.queryForObject("SELECT COUNT(*) FROM accounts", Integer.class)).isPositive();
         assertThat(control.queryForList("SELECT version FROM flyway_schema_history WHERE success ORDER BY installed_rank", String.class))
                 .endsWith("7");
@@ -52,8 +58,11 @@ class PhysicalMysqlProxyIntegrationTest {
              var bad = new MysqlCommitFaultProxy(TestMysql.HOST, controlPort);
              var direct = DriverManager.getConnection(url, "payout_test_app", password)) {
             assertThat(direct.isValid(2)).isTrue();
-            assertThat(serverIdentity(new JdbcTemplate(mysql.source(good.port(), false)))).isEqualTo(acceptedUuid);
-            var wrong = mysql.source(bad.port(), false);
+            assertThat(serverIdentity(new JdbcTemplate(mysql.bootstrapSource(good.port())))).isEqualTo(acceptedUuid);
+            var goodRun = new JdbcTemplate(mysql.source(good.port(), false));
+            assertThat(goodRun.queryForObject("SELECT DATABASE()", String.class)).isEqualTo(mysql.schema());
+            assertThat(goodRun.queryForObject("SELECT @@server_uuid", String.class)).isEqualTo(acceptedUuid);
+            var wrong = mysql.bootstrapSource(bad.port());
             assertThatThrownBy(wrong::getConnection).isInstanceOf(SQLException.class)
                     .hasMessageContaining("직접 연결과 JDBC 대상의 서버 UUID 불일치");
             assertThatThrownBy(() -> Flyway.configure().dataSource(wrong).load().migrate())

@@ -8,7 +8,6 @@ import com.portfolio.payout.event.repository.EventPayoutHistoryRepository;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
 import org.hibernate.exception.ConstraintViolationException;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Execution;
@@ -18,6 +17,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.ApplicationContext;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -39,7 +40,6 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -70,14 +70,15 @@ import static org.mockito.Mockito.when;
  */
 @IsolatedMysqlTest
 @Execution(ExecutionMode.SAME_THREAD)
-@SpringBootTest(properties = "event-payout.daily-product-id=700001")
+@SpringBootTest
+@TestPropertySource(properties = "payout.test.evidence-group=tx1")
 class EventPayoutClaimIntegrationTest {
 
-    private static final long PRODUCT_ID = 700001;
     private static final long MAX_AMOUNT = 500;
     private static final String RECEPTION = "2026-11-24T03:00:00Z";
 
-    @Autowired EventPayoutService service;
+    @Autowired ApplicationContext context;
+    EventPayoutService service;
     @Autowired JdbcTemplate jdbc;
     @Autowired PlatformTransactionManager transactions;
     @PersistenceContext EntityManager entityManager;
@@ -87,7 +88,6 @@ class EventPayoutClaimIntegrationTest {
     @MockitoBean PayoutExecutionService payoutExecution;
     @MockitoSpyBean EventPayoutHistoryRepository histories;
 
-
     JdbcTemplate observer;
     String customer;
     String funder;
@@ -96,6 +96,7 @@ class EventPayoutClaimIntegrationTest {
     String second;
     String inactive;
     long eventId;
+    long productId;
 
     @Autowired TestMysql testMysql;
     private CommittedFixtures fixtures;
@@ -136,22 +137,22 @@ class EventPayoutClaimIntegrationTest {
                 return statement;
             }, key);
             eventId = Objects.requireNonNull(key.getKey()).longValue();
-            jdbc.update("""
-                    INSERT INTO event_products (
-                        event_product_id, event_id, product_code, product_name, product_status,
-                        payout_cycle, payout_max_amount, created_datetime, updated_datetime
-                    ) VALUES (?, ?, 'TX1', '일일캐시', 'ACTIVE', 'DAILY', ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
-                    """, PRODUCT_ID, eventId, MAX_AMOUNT);
-            return new CommittedFixtures.Owner(List.of(customer, funder), eventId, PRODUCT_ID);
+            var productKey = new GeneratedKeyHolder();
+            jdbc.update(connection -> {
+                var statement = connection.prepareStatement("""
+                        INSERT INTO event_products (
+                            event_id, product_code, product_name, product_status, payout_cycle,
+                            payout_max_amount, created_datetime, updated_datetime
+                        ) VALUES (?, 'TX1', '일일캐시', 'ACTIVE', 'DAILY', ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                        """, Statement.RETURN_GENERATED_KEYS);
+                statement.setLong(1, eventId);
+                statement.setLong(2, MAX_AMOUNT);
+                return statement;
+            }, productKey);
+            productId = Objects.requireNonNull(productKey.getKey()).longValue();
         });
+        service = PayoutFixtureRequests.forProduct(context, productId);
         receiveAt(RECEPTION);
-    }
-
-    @AfterEach
-    void cleanTestFixtures() {
-        if (fixtures != null) {
-            fixtures.clean();
-        }
     }
 
     /**
@@ -294,9 +295,9 @@ class EventPayoutClaimIntegrationTest {
             case "PAUSED_EVENT" ->
                     jdbc.update("UPDATE event_main SET event_status = 'PAUSED' WHERE event_id = ?", eventId);
             case "INACTIVE_PRODUCT" ->
-                    jdbc.update("UPDATE event_products SET product_status = 'INACTIVE' WHERE event_product_id = ?", PRODUCT_ID);
+                    jdbc.update("UPDATE event_products SET product_status = 'INACTIVE' WHERE event_product_id = ?", productId);
             case "MONTHLY_PRODUCT" ->
-                    jdbc.update("UPDATE event_products SET payout_cycle = 'MONTHLY' WHERE event_product_id = ?", PRODUCT_ID);
+                    jdbc.update("UPDATE event_products SET payout_cycle = 'MONTHLY' WHERE event_product_id = ?", productId);
             default -> throw new AssertionError(kind);
         }
         assertRejectedWithoutWrites();
@@ -363,7 +364,7 @@ class EventPayoutClaimIntegrationTest {
     @CsvSource({"1,0,1", "500,0,1", "500,499,500",
             "9223372036854775807,9223372036854775806,9223372036854775807"})
     void storesBoundedDrawWithoutOverflow(long maximum, long draw, long amount) {
-        jdbc.update("UPDATE event_products SET payout_max_amount = ? WHERE event_product_id = ?", maximum, PRODUCT_ID);
+        jdbc.update("UPDATE event_products SET payout_max_amount = ? WHERE event_product_id = ?", maximum, productId);
         when(payoutRandom.nextLong(maximum)).thenReturn(draw);
         assertClaim(service.requestCheckIn(customer), "2026-11-24", amount);
         verify(payoutRandom, times(1)).nextLong(maximum);
@@ -683,7 +684,7 @@ class EventPayoutClaimIntegrationTest {
                 SELECT payout_period_key, HEX(tran_uuid) AS uuid, CAST(tran_date AS CHAR) AS business_date,
                        payout_amount, payout_status
                 FROM events_payouts WHERE customer_no = ? AND event_product_id = ?
-                """, customer, PRODUCT_ID)).singleElement().satisfies(row -> assertThat(row)
+                """, customer, productId)).singleElement().satisfies(row -> assertThat(row)
                 .containsEntry("payout_period_key", date).containsEntry("business_date", date)
                 .containsEntry("payout_amount", amount).containsEntry("payout_status", "PROCESSING")
                 .containsEntry("uuid", uuidHex(result.tranUuid())));
@@ -691,7 +692,7 @@ class EventPayoutClaimIntegrationTest {
                 SELECT attempt_no, tran_seq, tran_status, HEX(tran_uuid) AS uuid,
                        CAST(tran_date AS CHAR) AS business_date, payout_id
                 FROM events_payouts_history WHERE customer_no = ? AND event_product_id = ?
-                """, customer, PRODUCT_ID)).singleElement().satisfies(row -> assertThat(row)
+                """, customer, productId)).singleElement().satisfies(row -> assertThat(row)
                 .containsEntry("attempt_no", 1L).containsEntry("tran_seq", 1L)
                 .containsEntry("tran_status", "PROCESSING").containsEntry("business_date", date)
                 .containsEntry("payout_id", result.payoutId()).containsEntry("uuid", uuidHex(result.tranUuid())));
@@ -731,6 +732,5 @@ class EventPayoutClaimIntegrationTest {
                     created_datetime, updated_datetime
                 ) VALUES (?, ?, '2026-10-01', 'DEPOSIT', ?, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
                 """, accountNo, customerNo, status, balance);
-        fixtures.accountInserted(accountNo);
     }
 }

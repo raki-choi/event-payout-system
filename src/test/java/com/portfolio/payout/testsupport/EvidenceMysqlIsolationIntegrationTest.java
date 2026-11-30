@@ -46,6 +46,8 @@ class EvidenceMysqlIsolationIntegrationTest {
     void keepsPreservedRowsOutOfOrdinaryRepositoryQueriesInBothOrders(boolean evidenceFirst) {
         String group = evidenceFirst ? "probea" : "probeb";
         var before = readCandidates(ordinaryPayouts, ordinaryHistory);
+        assertThat(before.stale()).isEmpty();
+        assertThat(before.history()).isEmpty();
         var ordinaryUuid = UUID.randomUUID();
         var retainedUuid = UUID.randomUUID();
         if (!evidenceFirst) {
@@ -63,7 +65,7 @@ class EvidenceMysqlIsolationIntegrationTest {
             assertThat(isolated.directJdbc().queryForObject("SELECT @@server_uuid", String.class))
                     .isEqualTo(ordinary.directJdbc().queryForObject("SELECT @@server_uuid", String.class));
             assertThatThrownBy(() -> isolatedPool.queryForObject(
-                    "SELECT COUNT(*) FROM event_payout_test.customers", Long.class))
+                    "SELECT COUNT(*) FROM " + ordinary.schema() + ".customers", Long.class))
                     .isInstanceOf(DataAccessException.class);
             assertThatThrownBy(() -> ordinaryPool.queryForObject(
                     "SELECT COUNT(*) FROM " + isolated.schema() + ".customers", Long.class))
