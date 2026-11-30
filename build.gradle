@@ -32,6 +32,10 @@ dependencies {
 }
 
 tasks.named('test') {
+	def evidenceOutput = providers.environmentVariable('PAYOUT_TEST_EVIDENCE_OUTPUT')
+	if (evidenceOutput.isPresent()) {
+		reports.junitXml.outputLocation.set(new File(evidenceOutput.get(), 'junit'))
+	}
 	// The database and its connection settings can change between runs.
 	outputs.upToDateWhen { false }
 	useJUnitPlatform {

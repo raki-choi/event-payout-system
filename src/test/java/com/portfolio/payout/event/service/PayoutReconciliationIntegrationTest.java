@@ -22,7 +22,9 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationContext;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.context.annotation.Bean;
@@ -96,8 +98,9 @@ import static org.mockito.Mockito.when;
  * 별도 JDBC 연결로 커밋 결과를 관찰하고 로컬 TCP 프록시로 COMMIT 단절 위치를 제어한다.
  */
 @IsolatedMysqlTest
+@TestPropertySource(properties = "payout.test.evidence-group=tx4")
 @Execution(ExecutionMode.SAME_THREAD)
-@SpringBootTest(properties = "event-payout.daily-product-id=700004")
+@SpringBootTest
 @ExtendWith(OutputCaptureExtension.class)
 @Import(PayoutReconciliationIntegrationTest.ProxyConfiguration.class)
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
@@ -108,7 +111,6 @@ class PayoutReconciliationIntegrationTest {
     private static final Instant CUSTOMER_START = STARTED.minusSeconds(1800);
     private static final Instant CUSTOMER_EXPIRY = CUSTOMER_START.plusSeconds(600);
     private static final LocalDate BUSINESS_DATE = LocalDate.parse("2026-11-24");
-    private static final long PRODUCT_ID = 700004;
 
     @TestConfiguration(proxyBeanMethods = false)
     static class ProxyConfiguration {
@@ -125,7 +127,8 @@ class PayoutReconciliationIntegrationTest {
 
     @Autowired MysqlCommitFaultProxy proxy;
     private JdbcTemplate performance;
-    @Autowired EventPayoutService customerRequests;
+    @Autowired ApplicationContext context;
+    private EventPayoutService customerRequests;
     @Autowired PayoutReconciliationTransaction reconciliationTransaction;
     @Autowired PayoutExecutionService execution;
     @Autowired PayoutFailureService failureRecorder;
@@ -152,9 +155,17 @@ class PayoutReconciliationIntegrationTest {
 
     @Autowired TestMysql testMysql;
     private CommittedFixtures fixtures;
+    private long productId;
+    // 지급 마스터/이력의 이상 증거는 행 단위 후처리 대신 검수 DB에 보존한다.
+    private boolean retainInjectedEvidence;
 
     @BeforeEach
     void setUp() {
+        setUp(java.util.concurrent.ThreadLocalRandom.current().nextLong(1L << 40, 1L << 52));
+    }
+
+    private void setUp(long fixtureProductId) {
+        productId = fixtureProductId;
         observer = testMysql.directJdbc();
         performance = testMysql.performanceJdbc();
         String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
@@ -177,12 +188,13 @@ class PayoutReconciliationIntegrationTest {
                     INSERT INTO event_products (event_product_id, event_id, product_code, product_name, product_status,
                         payout_cycle, payout_max_amount, created_datetime, updated_datetime)
                     VALUES (?, ?, 'TX4', '일일 캐시', 'ACTIVE', 'DAILY', 500, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
-                    """, PRODUCT_ID, eventId);
+                    """, productId, eventId);
             uuid = UUID.randomUUID();
             payoutId = insertPayout(BUSINESS_DATE, uuid);
             insertHistory(payoutId, uuid, 1, 1, "PROCESSING", BUSINESS_DATE.toString());
-            return new CommittedFixtures.Owner(List.of(customer, funder), eventId, PRODUCT_ID);
+            return new CommittedFixtures.Owner(List.of(customer, funder), eventId, productId);
         });
+        customerRequests = PayoutFixtureRequests.forProduct(context, productId);
         when(payoutClock.instant()).thenReturn(EXPIRES.plusSeconds(1));
         when(payoutRandom.nextLong(500L)).thenReturn(99L);
     }
@@ -190,8 +202,8 @@ class PayoutReconciliationIntegrationTest {
     @AfterEach
     void cleanTestFixtures() {
         proxy.clearFault();
-        if (fixtures != null) {
-            fixtures.clean();
+        if (fixtures != null && !retainInjectedEvidence) {
+            fixtures.cleanAfterSyntheticEntries();
         }
     }
 
@@ -202,6 +214,8 @@ class PayoutReconciliationIntegrationTest {
      */
     @Test
     void fixtureSetupCollisionPreservesExistingCompletedPayout() {
+        fixtures.clean();
+        setUp(700004);
         execution.execute(claim(), new PayoutExecutionService.CompletionObservation());
         assertCompletedPayment();
         assertHistory(uuid, List.of("PROCESSING", "COMPLETED"));
@@ -211,7 +225,7 @@ class PayoutReconciliationIntegrationTest {
         collidingTest.testMysql = testMysql;
         collidingTest.proxy = proxy;
         try {
-            assertThatThrownBy(collidingTest::setUp)
+            assertThatThrownBy(() -> collidingTest.setUp(productId))
                     .isInstanceOf(DuplicateKeyException.class)
                     .hasMessageContaining("700004");
         } finally {
@@ -227,7 +241,7 @@ class PayoutReconciliationIntegrationTest {
 
     private List<List<Map<String, Object>>> completedFixtureSnapshot() {
         return List.of(
-                observer.queryForList("SELECT * FROM event_products WHERE event_product_id = ?", PRODUCT_ID),
+                observer.queryForList("SELECT * FROM event_products WHERE event_product_id = ?", productId),
                 observer.queryForList("SELECT * FROM events_payouts WHERE payout_id = ?", payoutId),
                 observer.queryForList("SELECT * FROM events_payouts_history WHERE payout_id = ? ORDER BY tran_seq",
                         payoutId),
@@ -284,13 +298,13 @@ class PayoutReconciliationIntegrationTest {
     @ParameterizedTest
     @ValueSource(strings = {"COMPLETED", "FAILED", "REVIEW_REQUIRED"})
     void customerCheckInReturnsTerminalStateEvidence(String status) {
-        when(payoutClock.instant()).thenReturn(CUSTOMER_EXPIRY);
         if ("COMPLETED".equals(status)) {
             execution.execute(claim(), new PayoutExecutionService.CompletionObservation());
         } else {
             markTerminal(status);
         }
 
+        when(payoutClock.instant()).thenReturn(CUSTOMER_EXPIRY);
         var response = customerRequests.requestCheckIn(customer);
 
         assertThat(response.outcome()).isEqualTo(EXISTING);
@@ -331,7 +345,7 @@ class PayoutReconciliationIntegrationTest {
             assertThatThrownBy(() -> customerRequests.requestRetry(customer, payoutId, uuid))
                     .isInstanceOf(IllegalArgumentException.class);
             assertThat(observer.queryForObject("SELECT COUNT(*) FROM events_payouts WHERE event_product_id = ?",
-                    Integer.class, PRODUCT_ID)).isOne();
+                    Integer.class, productId)).isOne();
         }
         assertNoPayment();
     }
@@ -560,6 +574,7 @@ class PayoutReconciliationIntegrationTest {
         markTerminal("FAILED");
         when(payoutClock.instant()).thenReturn(CUSTOMER_EXPIRY);
         UUID failedUuid = uuid;
+        retainInjectedEvidence = !"DEBIT".equals(defect);
         switch (defect) {
             case "CURRENT_UUID" -> insertPayout(BUSINESS_DATE.minusDays(1), uuid);
             case "PREVIOUS_UUID" -> {
@@ -963,6 +978,8 @@ class PayoutReconciliationIntegrationTest {
     @ParameterizedTest
     @ValueSource(strings = {"pair", "onlyDebit", "onlyCredit", "extra", "previous"})
     void quarantinesProcessingWithAnyPaymentEvidence(String defect) {
+        // 실제 TX4가 남기는 REVIEW_REQUIRED 이력은 합성 원장 후처리의 범위 밖이다.
+        retainInjectedEvidence = true;
         if ("previous".equals(defect)) {
             markTerminal("FAILED");
             var retry = retryClaims.claim(customer, payoutId, uuid, STARTED.plusSeconds(1), new PayoutClaimWrite());
@@ -1037,6 +1054,7 @@ class PayoutReconciliationIntegrationTest {
     @ValueSource(strings = {"mixedAttempt", "duplicateAttempt", "missingFirst", "conflictingTerminal",
             "wrongBusinessKey", "foreignHistory", "foreignMaster", "sequenceLimit"})
     void refusesToAppendWhenCurrentHistoryIsUnsafe(String defect) {
+        retainInjectedEvidence = true;
         switch (defect) {
             case "mixedAttempt" -> insertHistory(payoutId, uuid, 2, 4, "PROCESSING", BUSINESS_DATE.toString());
             case "duplicateAttempt" ->
@@ -1074,6 +1092,7 @@ class PayoutReconciliationIntegrationTest {
      */
     @Test
     void recordsReviewWhenOnlyPreviousHistoryIsInconsistent() {
+        retainInjectedEvidence = true;
         markTerminal("FAILED");
         var retry = retryClaims.claim(customer, payoutId, uuid, STARTED.plusSeconds(1), new PayoutClaimWrite());
         insertHistory(payoutId, uuid, 1, 3, "COMPLETED", BUSINESS_DATE.toString());
@@ -1685,7 +1704,7 @@ class PayoutReconciliationIntegrationTest {
                                     AND locks.INDEX_NAME = 'PRIMARY' AND locks.LOCK_DATA = ?
                                     AND LOWER(threads.PROCESSLIST_INFO) LIKE '%for update%'
                                     AND LOWER(threads.PROCESSLIST_INFO) NOT LIKE '%nowait%'
-                                """, Integer.class, TestMysql.SCHEMA, Long.toString(payoutId)) >= count);
+                                """, Integer.class, testMysql.schema(), Long.toString(payoutId)) >= count);
     }
 
     private TransactionTemplate observerTransaction() {
@@ -1826,6 +1845,7 @@ class PayoutReconciliationIntegrationTest {
     }
 
     private void markTerminal(String state) {
+        retainInjectedEvidence |= !"FAILED".equals(state);
         observer.update("""
                 UPDATE events_payouts SET payout_status = ?,
                     completed_datetime = CASE WHEN ? = 'COMPLETED' THEN processing_started_datetime END
@@ -1841,7 +1861,7 @@ class PayoutReconciliationIntegrationTest {
                     processing_started_datetime, created_datetime, updated_datetime)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 100, 'PROCESSING',
                     '2026-11-24 14:55:00.123456', '2026-11-24 14:55:00.123456', '2026-11-24 14:55:00.123456')
-                """, eventId, PRODUCT_ID, customer, date.toString(), debit, credit, binary(attemptUuid), date);
+                """, eventId, productId, customer, date.toString(), debit, credit, binary(attemptUuid), date);
     }
 
     private void insertHistory(long id, UUID attemptUuid, int attemptNo, int sequence, String state, String period) {
@@ -1858,7 +1878,7 @@ class PayoutReconciliationIntegrationTest {
 
     private void insertEntry(UUID attemptUuid, String accountNo, String owner, String type, long amount,
                              LocalDate date, int sequence) {
-        fixtures.insertSyntheticEntry(accountNo, date, sequence, type, amount, owner, attemptUuid);
+        fixtures.insertSyntheticEntry(payoutId, accountNo, date, sequence, type, amount, owner, attemptUuid);
     }
 
     private void insertAccount(String account, String owner, long balance) {

@@ -3,20 +3,17 @@ package com.portfolio.payout.testsupport;
 import com.portfolio.payout.deposit.service.DepositTransferService;
 import com.portfolio.payout.deposit.service.TransferCommand;
 import java.time.LocalDate;
-import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.support.JdbcTransactionManager;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -24,15 +21,13 @@ import org.springframework.transaction.support.TransactionTemplate;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** 검수 전용 DB에서 N01 fixture 정리의 소유권, 원자성 및 실제 잠금 순서를 검증한다. */
+/** 검수 전용 DB에서 N01의 소유권과 잠금을 검증하고, 거부된 증거는 해당 DB에 보존한다. */
 @IsolatedMysqlTest
+@TestPropertySource(properties = "payout.test.evidence-group=n01")
 @SpringBootTest
 class FixtureCleanupIntegrationTest {
 
     private static final LocalDate DATE = LocalDate.of(2026, 11, 28);
-
-    private final List<TestFixture> createdFixtures = new ArrayList<>();
-    private final HashSet<String> createdTransactions = new HashSet<>();
 
     @Autowired TestMysql mysql;
     @Autowired DepositTransferService transfers;
@@ -89,7 +84,7 @@ class FixtureCleanupIntegrationTest {
         var jdbc = mysql.directJdbc();
         var owner = fixture(jdbc, 1, false);
         String account = owner.first();
-        UUID uuid = newTransaction();
+        UUID uuid = UUID.randomUUID();
         jdbc.update("""
                 INSERT INTO account_entries (account_no,tran_date,tran_seq,tran_type,tran_amount,customer_no,
                     tran_uuid,created_datetime,updated_datetime)
@@ -212,9 +207,7 @@ class FixtureCleanupIntegrationTest {
             if (payout) seedPayout(jdbc, keys, id);
             return new CommittedFixtures.Owner(keys, id, id);
         });
-        var fixture = new TestFixture(cleanup, keys, id);
-        createdFixtures.add(fixture);
-        return fixture;
+        return new TestFixture(cleanup, keys, id);
     }
 
     private void seedPayout(JdbcTemplate jdbc, List<String> keys, long id) {
@@ -272,59 +265,7 @@ class FixtureCleanupIntegrationTest {
     }
 
     private TransferCommand command(String from, String to, long amount) {
-        return new TransferCommand(from, to, amount, newTransaction(), DATE);
-    }
-
-    private UUID newTransaction() {
-        UUID uuid = UUID.randomUUID();
-        createdTransactions.add(uuid.toString());
-        return uuid;
-    }
-
-    /**
-     * 이 테스트가 두 fixture의 INSERT를 모두 확인한 경우에만 합성 증거 전체를 한 TX에서 정리한다.
-     * 테스트되지 않은 UUID나 외부 계좌가 발견되면 손대지 않고 청소를 실패시킨다.
-     */
-    @AfterEach
-    void retireTestOwnedEvidence() {
-        if (createdFixtures.isEmpty()) return;
-        var jdbc = mysql.directJdbc();
-        var keys = createdFixtures.stream().flatMap(fixture -> fixture.keys().stream()).sorted().toList();
-        var payoutIds = createdFixtures.stream().map(TestFixture::eventId).filter(java.util.Objects::nonNull).toList();
-        var tx = new TransactionTemplate(new JdbcTransactionManager(jdbc.getDataSource()));
-        tx.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
-        tx.executeWithoutResult(status -> {
-            for (String key : keys) {
-                assertThat(jdbc.queryForList("SELECT customer_no FROM accounts WHERE account_no=? FOR UPDATE",
-                        String.class, key)).allMatch(key::equals);
-                assertThat(jdbc.queryForList("""
-                        SELECT BIN_TO_UUID(tran_uuid) FROM account_entries WHERE account_no=? FOR UPDATE
-                        """, String.class, key)).allMatch(createdTransactions::contains);
-            }
-            for (String uuid : createdTransactions.stream().sorted().toList()) {
-                var rows = jdbc.queryForList("""
-                        SELECT account_no,customer_no FROM account_entries WHERE tran_uuid=UUID_TO_BIN(?) FOR UPDATE
-                        """, uuid);
-                assertThat(rows).allMatch(row -> keys.contains(row.get("account_no")) && keys.contains(row.get("customer_no")));
-                assertThat(jdbc.queryForList("""
-                        SELECT payout_id FROM events_payouts WHERE tran_uuid=UUID_TO_BIN(?) FOR UPDATE
-                        """, Long.class, uuid)).allMatch(payoutIds::contains);
-                assertThat(jdbc.queryForList("""
-                        SELECT payout_id FROM events_payouts_history WHERE tran_uuid=UUID_TO_BIN(?) FOR UPDATE
-                        """, Long.class, uuid)).allMatch(payoutIds::contains);
-                jdbc.update("DELETE FROM account_entries WHERE tran_uuid=UUID_TO_BIN(?)", uuid);
-            }
-            for (long id : payoutIds) {
-                jdbc.update("DELETE FROM events_payouts_history WHERE payout_id=?", id);
-                jdbc.update("DELETE FROM events_payouts WHERE payout_id=? AND event_id=? AND event_product_id=?", id, id, id);
-                jdbc.update("DELETE FROM event_products WHERE event_product_id=? AND event_id=?", id, id);
-                jdbc.update("DELETE FROM event_main WHERE event_id=?", id);
-            }
-            for (String key : keys) {
-                jdbc.update("DELETE FROM accounts WHERE account_no=? AND customer_no=?", key, key);
-                jdbc.update("DELETE FROM customers WHERE customer_no=?", key);
-            }
-        });
+        return new TransferCommand(from, to, amount, UUID.randomUUID(), DATE);
     }
 
     private static void await(CountDownLatch latch) {

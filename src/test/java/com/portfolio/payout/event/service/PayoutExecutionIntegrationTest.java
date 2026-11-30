@@ -19,7 +19,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationContext;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
@@ -73,16 +75,17 @@ import static org.mockito.Mockito.when;
  * 테스트에서 제어하고, 지급 원장과 계좌 원장의 커밋·롤백은 실제 DB의 독립 JDBC 연결에서 관찰한다.
  */
 @IsolatedMysqlTest
+@TestPropertySource(properties = "payout.test.evidence-group=tx2")
 @Execution(ExecutionMode.SAME_THREAD)
-@SpringBootTest(properties = "event-payout.daily-product-id=700002")
+@SpringBootTest
 class PayoutExecutionIntegrationTest {
 
-    private static final long PRODUCT_ID = 700002;
     private static final long AMOUNT = 100;
     private static final Instant RECEPTION = Instant.parse("2026-11-24T14:55:00Z");
     private static final LocalDate BUSINESS_DATE = LocalDate.of(2026, 11, 24);
 
-    @Autowired EventPayoutService service;
+    @Autowired ApplicationContext context;
+    private EventPayoutService service;
     @MockitoSpyBean PayoutClaimService claims;
     @Autowired JdbcTemplate jdbc;
     @Autowired PlatformTransactionManager transactions;
@@ -105,9 +108,13 @@ class PayoutExecutionIntegrationTest {
 
     @Autowired TestMysql testMysql;
     private CommittedFixtures fixtures;
+    private long productId;
+    // 지급 마스터/이력의 이상 증거는 행 단위 후처리 대신 검수 DB에 보존한다.
+    private boolean retainInjectedEvidence;
 
     @BeforeEach
     void setUp() {
+        productId = java.util.concurrent.ThreadLocalRandom.current().nextLong(1L << 40, 1L << 52);
         observer = testMysql.directJdbc();
         String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         customer = "TC" + suffix;
@@ -147,16 +154,17 @@ class PayoutExecutionIntegrationTest {
                         event_product_id, event_id, product_code, product_name, product_status,
                         payout_cycle, payout_max_amount, created_datetime, updated_datetime
                     ) VALUES (?, ?, 'TX2', '일일캐시', 'ACTIVE', 'DAILY', ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
-                    """, PRODUCT_ID, eventId, 500);
-            return new CommittedFixtures.Owner(List.of(customer, otherCustomer, funder), eventId, PRODUCT_ID);
+                    """, productId, eventId, 500);
+            return new CommittedFixtures.Owner(List.of(customer, otherCustomer, funder), eventId, productId);
         });
+        service = PayoutFixtureRequests.forProduct(context, productId);
         when(payoutClock.instant()).thenReturn(RECEPTION);
         when(payoutRandom.nextLong(500L)).thenReturn(AMOUNT - 1);
     }
 
     @AfterEach
     void cleanTestFixtures() {
-        if (fixtures != null) {
+        if (fixtures != null && !retainInjectedEvidence) {
             fixtures.clean();
         }
     }
@@ -277,6 +285,7 @@ class PayoutExecutionIntegrationTest {
      */
     @Test
     void payoutLosingUuidRaceDoesNotClaimOrdinaryTransferAsPayment() throws Exception {
+        retainInjectedEvidence = true;
         String ordinaryDebit = guard + "-D";
         String ordinaryCredit = guard + "-C";
         insertAccount(ordinaryDebit, funder, 1_000);
@@ -346,6 +355,7 @@ class PayoutExecutionIntegrationTest {
      */
     @Test
     void matchingOrdinaryLedgerPairDoesNotProvePayoutCompletion() {
+        retainInjectedEvidence = true;
         var claim = claimOnly(customer);
         var command = new TransferCommand(debit, credit, AMOUNT, claim.tranUuid(), BUSINESS_DATE);
         transfers.transfer(command);
@@ -428,6 +438,7 @@ class PayoutExecutionIntegrationTest {
     void rejectsInconsistentHistoryOfInitialAttempt(int attemptNo, String status, boolean addValidLatest) {
         // Given. 이전 TX1은 커밋됐으나 최신 상태 또는 같은 UUID 안의 시도번호가 불일치한다.
         var claim = claimOnly(customer);
+        retainInjectedEvidence = true;
         insertHistory(claim.payoutId(), attemptNo, 2, status);
         if (addValidLatest) {
             insertHistory(claim.payoutId(), 1, 3, "PROCESSING");
@@ -764,8 +775,81 @@ class PayoutExecutionIntegrationTest {
         verify(payoutRandom, times(1)).nextLong(500L);
     }
 
+    /**
+     * 실제 TX2가 완료 이력까지 flush한 동안 정리는 지급 마스터 잠금을 기다려야 한다.
+     * 커밋 뒤 최신 COMPLETED와 원장 쌍을 함께 보고 정리해야 미지급 상태로 잘못 판단하지 않는다.
+     */
+    @Test
+    void cleanupWaitsForTx2AndReadsCommittedPaymentEvidence() throws Exception {
+        var claim = claimOnly(customer);
+        var flushed = new CountDownLatch(1);
+        var commit = new CountDownLatch(1);
+        afterHistoryFlush(entry -> {
+            if ("COMPLETED".equals(entry.getTranStatus())) {
+                flushed.countDown();
+                await(commit);
+            }
+        });
+
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var payout = executor.submit(() -> execute(claim));
+            try {
+                await(flushed);
+                assertProcessing(observer, claim.payoutId(), claim.tranUuid());
+                assertNoEntries(observer, claim.tranUuid());
+                var cleanup = executor.submit(fixtures::clean);
+                testMysql.awaitLockWait("events_payouts", "PRIMARY");
+                assertThat(cleanup).isNotDone();
+                commit.countDown();
+                assertThat(payout.get(15, TimeUnit.SECONDS).outcome()).isEqualTo(COMPLETED);
+                cleanup.get(15, TimeUnit.SECONDS);
+            } finally {
+                commit.countDown();
+            }
+        }
+        assertThat(observer.queryForList("SELECT * FROM events_payouts WHERE payout_id = ?", claim.payoutId()))
+                .isEmpty();
+        assertThat(history(observer, claim.payoutId(), claim.tranUuid())).isEmpty();
+        assertNoEntries(observer, claim.tranUuid());
+    }
+
+    /**
+     * 정리가 지급 마스터를 먼저 잠그면 TX2는 그 마스터가 삭제될 때까지 실행권을 확인할 수 없다.
+     * 대기 뒤 종료된 TX2가 잔액, Version 또는 원장을 남기지 않는지 확인한다.
+     */
+    @Test
+    void cleanupFirstPreventsWaitingTx2FromCreatingLedger() throws Exception {
+        var claim = claimOnly(customer);
+        var accountLocked = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var gate = executor.submit(() -> transaction().executeWithoutResult(status -> {
+                lockAccount(debit);
+                accountLocked.countDown();
+                await(release);
+            }));
+            try {
+                await(accountLocked);
+                var cleanup = executor.submit(fixtures::clean);
+                testMysql.awaitLockWait("accounts", "PRIMARY");
+                var payout = executor.submit(() -> execute(claim));
+                testMysql.awaitLockWait("events_payouts", "PRIMARY");
+                assertThat(payout).isNotDone();
+                release.countDown();
+                gate.get(15, TimeUnit.SECONDS);
+                cleanup.get(15, TimeUnit.SECONDS);
+                assertThatThrownBy(() -> payout.get(15, TimeUnit.SECONDS)).hasCauseInstanceOf(IllegalStateException.class);
+            } finally {
+                release.countDown();
+            }
+        }
+        assertThat(history(observer, claim.payoutId(), claim.tranUuid())).isEmpty();
+        assertNoEntries(observer, claim.tranUuid());
+        assertThat(observer.queryForList("SELECT * FROM accounts WHERE account_no IN (?, ?)", debit, credit)).isEmpty();
+    }
+
     private PayoutClaimResult claimOnly(String owner) {
-        return claims.claim(new PayoutClaimAttempt(owner, PRODUCT_ID, RECEPTION));
+        return claims.claim(new PayoutClaimAttempt(owner, productId, RECEPTION));
     }
 
     private PayoutClaimResult execute(PayoutClaimResult claim) {
