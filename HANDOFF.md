@@ -42,7 +42,7 @@ set -a
 . ./.env.test
 set +a
 docker compose --env-file .env.test -f compose.test.yaml up -d --wait
-bash gradlew test
+bash gradlew test --tests '*TestIsolationIntegrationTest'
 ```
 
 Windows PowerShell:
@@ -68,9 +68,10 @@ Get-Content .env.test | ForEach-Object {
     [Environment]::SetEnvironmentVariable($key, $value, 'Process')
 }
 docker compose --env-file .env.test -f compose.test.yaml up -d --wait
-.\gradlew.bat test
+.\gradlew.bat test --tests '*TestIsolationIntegrationTest'
 ```
 
+- 위 실행은 일반 테스트 DB의 접속·소유권 확인이다. 전체 회귀와 증거 보존 시험은 이 문서의 Phase 6-3 N03·N04 절차를 사용한다.
 - 계정과 표식은 테스트 볼륨 최초 초기화 시 등록된다. 같은 볼륨을 다시 쓸 때는 처음에 사용한 `.env.test`를 사용한다. 테스트 종료 후 볼륨을 보존하며 멈추려면 동일한 Compose 명령의 `up -d --wait`를 `stop`으로 바꾼다.
 - 자동 Flyway 및 모든 JDBC 통합 테스트는 테스트 전용 앱 계정으로 접속한다. `test` 프로파일, 전용 주소·스키마·계정, 인스턴스 표식, 서버 UUID와 실제 grants를 확인한다. TX4의 TCP 프록시는 검증된 서버로만 전달하며 별도 관측 계정으로 NOWAIT 증거를 읽는다.
 - Setup을 커밋한 경우에만 소유 고객·계좌 및 이벤트 상품의 FK로 확인한 행을 같은 정리 트랜잭션에서 삭제한다. setup 결과를 확인하지 못하면 정리를 건너뛰고, 정리 중 FK 등 오류가 발생하면 전체를 롤백한다.
@@ -179,3 +180,47 @@ V9의 복합 UNIQUE는 일반 이체와 지급 TX2가 공유하는 계좌원장�
 - 기존 Phase 6의 91.51점과 HOLD는 이전 기준 형상의 기록입니다. 수정된 형상의 최종 Quality Gate는 별도의 독립 검수에서 판정합니다.
 
 Phase 6-1 실제 검증 결과는 전체 278건(기존 271건, 신규 7건), 별도 영향 범위 23건, 각 실패·오류·건너뜀 0건입니다. 대조 DB는 Flyway V7을 유지했고, 접속 차단 시험 전후 binlog 파일과 위치도 동일했습니다. Phase 6의 별도 재현 코드를 수정 형상에서 다시 실행해 정리 전후의 90/110원과 두 원장 행이 동일함을 관측했습니다.
+
+## Phase 6-3 fixture 정리 및 지급 증거 보존
+
+기준은 main `000f740cd57ec88de0af4fbea98c24ef6c193b06`이다. 일반 정리는 REQUIRES_NEW / REPEATABLE READ 트랜잭션에서 지급 마스터와 계좌를 기존 순서로 잠근다. 이후 최신 전체 HISTORY와 각 시도 UUID의 전체 원장, 외부 참조를 검사하고 삭제한다.
+
+- PROCESSING과 FAILED는 최초 PROCESSING 및 현재 상태와 일치하는 이력이 있고 모든 시도의 원장이 비어야 한다. 완료는 현재 시도에 마스터의 계좌·고객·업무일·금액과 일치하는 DEBIT/CREDIT 각 1건과 완료 이력의 일시가 필요하다. 이전 시도는 FAILED이며 원장이 없어야 한다.
+- REVIEW_REQUIRED, 미지원 상태, 불완전한 이력·원장 및 외부 참조를 발견하면 정리를 거부한다. 일반 이체는 기존 정상 입출금 쌍과 소유권을 확인한다.
+- `insertSyntheticEntry`는 fixture 소유 지급 ID·시도 UUID를 확인하고, 독립 INSERT의 실제 행 전체를 커밋 확인 뒤 등록한다. `cleanAfterSyntheticEntries`는 행이 등록 당시와 같고 이를 제외한 실제 증거가 일반 정리 기준에 맞을 때만 실행한다.
+- 지급 마스터·이력을 의도적으로 훼손한 시험, 실제 TX4가 보류 이력을 기록한 시험 및 교차 fixture 증거는 새 검수 DB에 보존한다. 이 시험들의 상품 ID는 실행별로 분리한다. F02의 충돌 대조는 상품 700004를 사용한다. 회귀에는 새 Compose 프로젝트와 새 테스트 볼륨을 사용한다.
+
+전체 회귀 시 `PAYOUT_TEST_CONTROL_PORT`를 설정하고 별도의 MySQL 서버 UUID와 데이터 볼륨을 사용하는 V7 대조 인스턴스를 준비한다. `FixturePayoutEvidenceIntegrationTest`는 N02-T01~T07의 정리 전후를 독립 JDBC로 확인한다. `PayoutExecutionIntegrationTest`의 두 정리 경합 사례는 실제 TX2와 InnoDB 행 잠금을 사용한다. N02-T08은 물리 프록시를 포함한 전체 JUnit 결과를 기준으로 집계한다. 최종 독립 재검수 전 Quality Gate는 HOLD다.
+
+2026-11-30 KST 자체 검증에서 기존 278개 실행 사례와 신규 44개가 모두 통과했다. 별도 영향 범위는 기존 23개와 신규 44개로 총 67개다. 두 실행 모두 실패·오류·건너뜀은 각각 0개다. 전체 회귀는 MySQL 8.4.13.1 물리 대조 프록시를 포함했다. 원시 증거와 검수 패치는 /workspace/work/event-payout-phase6-3에 보존했다.
+
+## Phase 6-3 N03·N04 추가 보완
+
+N03은 정리 대상 밖 지급의 이력에 기록된 고객번호와 상품 ID를 각각 검사한다. V7 이력에 두 키의 FK나 인덱스가 없으므로 REPEATABLE READ에서 이력 PRIMARY 인덱스 전체를 잠금 읽기한다. 정리 시작 전에 진행 중인 외부 이력 UPDATE의 커밋을 기다려 최신 참조를 검사하며, 최초 DELETE 직전 시작한 외부 INSERT는 다음 키 잠금에 대기한다. 이 잠금은 정리 트랜잭션 종료까지 유지된다. 시험이 종료된 fixture에는 추가 쓰기를 하지 않는다. 다른 이력 작업과의 교착 또는 타임아웃은 정리 실패와 전체 롤백으로 전파된다.
+
+N04는 검증된 주 MySQL 8.4.13.1에서 매 실행마다 새 증거 스키마와 최소 권한 계정을 만든다. 일반 테스트 계정과 증거 스키마 계정의 교차 조회 권한은 없다. 동일 그룹에서 Spring DataSource, Hikari, Flyway, 직접 JDBC와 실제 TCP 프록시 모두 같은 스키마로 접속한다. 관측 전용 계정의 InnoDB 대기는 실제 스키마와 연결 식별자로 범위를 제한한다.
+
+| 스키마 그룹 | 시험 클래스 · 할당 이유 |
+| --- | --- |
+| tx2 | PayoutExecutionIntegrationTest · TX4 보류, 이력 혼입 및 TX2 경합 |
+| tx3 | PayoutFailureIntegrationTest · 의도적 상태·이력 오류와 합성 원장 |
+| tx4 | PayoutReconciliationIntegrationTest · 실제 TX4 보류, 불완전 이력·원장, 700004 충돌과 실제 TCP |
+| n01 | FixtureCleanupIntegrationTest · 교차 소유 금융거래와 정리 거부 증거 |
+| n02 | FixturePayoutEvidenceIntegrationTest · N02와 N03의 불완전·외부 참조 및 커밋 불명확 증거 |
+| probea, probeb | EvidenceMysqlIsolationIntegrationTest의 두 순서 · 각 순서마다 독립 보존 스키마 |
+| event_payout_test | 정상 정리·롤백이 가능한 나머지 일반 시험과 실제 물리 프록시의 주 DB 관측 |
+
+각 그룹 내부의 기존 단언과 SQL을 확인했다. 클래스 그룹 내 금융 조회는 고객, 계좌, 상품, 지급 ID 또는 UUID로 제한된다. 고정 상품 700004는 tx4 그룹의 한 충돌 대조 시험에서만 사용하며 정상 정리한다. 전역 Repository 조회를 검증하는 두 순서는 별도 probe 스키마를 사용한다. 일반 DB에는 트랜잭션이 끝나면 롤백되는 정상 대조 지급을 사용한다. 전체 회귀 직후 같은 주 서버에서 영향 범위 시험을 다시 실행해도 새 실행 ID를 사용한다.
+
+Python 3.11 이상과 Docker Compose 환경에서 새 주 인스턴스 및 V7 물리 대조 인스턴스를 준비하고 테스트 자격 환경과 PAYOUT_TEST_CONTROL_PORT를 로드한 뒤 실행한다.
+
+    python3 docker/test-mysql/run-evidence-tests.py \
+      --container <주-테스트-컨테이너> --output /절대경로/검수/phase6-3-full
+
+필터 실행에는 출력 경로를 새로 지정하고 명령 끝에 다음처럼 Gradle 필터를 전달한다.
+
+    -- --tests '*FixturePayoutEvidenceIntegrationTest' --tests '*EvidenceMysqlIsolationIntegrationTest'
+
+실행 도구는 일반 인스턴스 표식과 UUID를 검사한 뒤 새 스키마만 생성한다. 출력 경로에 실행 ID·서버·스키마 목록, 실제 관련 행 SQL 덤프, Gradle 로그, JUnit XML 및 SHA-256을 보존한다. Gradle이 정상 종료하고 증거 무결성과 그룹 연결 0개를 확인한 경우, 해당 실행 계정을 잠그고 이 실행의 스키마와 계정만 종료한다. Gradle 실패·중단·소유권 또는 저장 검증 실패 시 생성한 증거 스키마를 보존한다. 일반 DB나 이전 검수 볼륨은 이 작업의 종료 대상에서 제외한다.
+
+2026-11-30 KST에 전체 332건(기존 322건, 신규 10건)과 별도 영향 범위 77건(기존 67건, 신규 10건)을 통과했다. 두 실행 모두 실패·오류·건너뜀 0건이며 실제 물리 프록시를 실행했다. 일반 DB에는 실행 전후 금융 행과 전역 조회 결과가 모두 0건이었다. 실패 수명 시험에서 의도적인 물리 포트 오류 후 증거 스키마와 덤프를 보존했고, 같은 일반 DB로 새 스키마를 만들어 영향 범위를 다시 통과했다. 증거는 /workspace/work/event-payout-phase6-3/n03-n04에 둔다.

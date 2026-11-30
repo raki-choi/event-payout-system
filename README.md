@@ -75,7 +75,7 @@ set -a
 . ./.env.test
 set +a
 docker compose --env-file .env.test -f compose.test.yaml up -d --wait
-bash gradlew test
+bash gradlew test --tests '*TestIsolationIntegrationTest'
 ```
 
 **Windows PowerShell**
@@ -101,8 +101,10 @@ Get-Content .env.test | ForEach-Object {
     [Environment]::SetEnvironmentVariable($key, $value, 'Process')
 }
 docker compose --env-file .env.test -f compose.test.yaml up -d --wait
-.\gradlew.bat test
+.\gradlew.bat test --tests '*TestIsolationIntegrationTest'
 ```
+
+위 명령은 일반 테스트 DB의 접속과 소유권 검사를 실행합니다. 전체 회귀 또는 증거 보존 시험에는 [별도 실행 절차](HANDOFF.md#phase-6-3-n03n04-추가-보완)를 사용합니다.
 
 기존 테스트 볼륨을 재사용할 때는 최초 생성에 사용한 `.env.test`를 사용합니다. 같은 셸에서 프로젝트를 바꾸면 해당 프로젝트의 `.env.test`를 다시 불러옵니다. 별도 검증 프로젝트를 만들 때는 시작 전 `COMPOSE_PROJECT_NAME`을 지정하고 포트 3308을 확보합니다. 테스트 DB만 멈추고 데이터를 보존하려면 다음 명령을 사용합니다.
 
@@ -116,7 +118,9 @@ docker compose --env-file .env.test -f compose.test.yaml stop
 
 ```bash
 bash gradlew test --tests '*disjointPairsContendForSameUuidUntilFirstTransactionEnds'
-bash gradlew test --tests '*tx2DisconnectBeforeCommitLeavesPayoutUnpaidUntilReconciliation' \
+primary=$(docker compose --env-file .env.test -f compose.test.yaml ps -q mysql-test)
+python3 docker/test-mysql/run-evidence-tests.py --container "$primary" --output /절대경로/검수/tcp -- \
+  --tests '*tx2DisconnectBeforeCommitLeavesPayoutUnpaidUntilReconciliation' \
   --tests '*tx2CommitResponseLossIsReconciledWithoutAnotherTransfer' \
   --tests '*tx3CommitFaultPreservesTx2ErrorAndReconcilesUnpaidPayout'
 ```
@@ -125,7 +129,6 @@ Windows PowerShell:
 
 ```powershell
 .\gradlew.bat test --tests '*disjointPairsContendForSameUuidUntilFirstTransactionEnds'
-.\gradlew.bat test --tests '*tx2DisconnectBeforeCommitLeavesPayoutUnpaidUntilReconciliation' --tests '*tx2CommitResponseLossIsReconciledWithoutAnotherTransfer' --tests '*tx3CommitFaultPreservesTx2ErrorAndReconcilesUnpaidPayout'
 ```
 
 ## 검증 결과
@@ -155,6 +158,10 @@ README 재현은 2026-11-28 Linux amd64에서 Temurin 21.0.13.1, Gradle 9.8.2, D
 
 커밋된 테스트 fixture를 정리하기 전에 계좌를 잠그고, 같은 UUID의 전체 원장과 지급 참조를 확인합니다. 다른 fixture의 계좌나 지급이 한 건이라도 연결돼 있거나 소유권이 불명확하면 정리 트랜잭션 전체가 실패하며 기존 데이터를 보존합니다. 기존 대사 시험이 의도적으로 삽입하는 비정상 원장은 해당 INSERT에서 얻은 행 ID로 소유권을 확인합니다.
 
-기본 `bash gradlew test`는 정상 테스트 인스턴스에서 N01의 정리 및 실제 이체 경합을 검사합니다. 잘못된 물리 DB를 향하는 TCP 프록시 검증까지 실행하려면 별도 검수 인스턴스를 추가로 준비하고 `PAYOUT_TEST_CONTROL_PORT`를 설정합니다. 환경을 구성하지 않은 기본 실행에는 이 추가 시험을 포함하지 않습니다. [대조 인스턴스 준비와 실행](HANDOFF.md#phase-6-1-검증-및-인수인계)
+Phase 6-1 당시 기본 Gradle 실행은 N01의 정리 및 실제 이체 경합을 검사했습니다. 현재 정리 시험과 전체 회귀에는 아래 증거 스키마 실행 절차를 사용합니다. 잘못된 물리 DB를 향하는 TCP 프록시 검증까지 실행하려면 별도 검수 인스턴스를 추가로 준비하고 `PAYOUT_TEST_CONTROL_PORT`를 설정합니다. 환경을 구성하지 않은 기본 실행에는 이 추가 시험을 포함하지 않습니다. [대조 인스턴스 준비와 실행](HANDOFF.md#phase-6-1-검증-및-인수인계)
 
 Phase 6-1 Linux amd64 검수에서는 MySQL 8.4.13.1과 Temurin 21로 기존 271건과 신규 7건을 실행해 278건 모두 통과했습니다. 정리·F02·TCP 장애의 영향 범위 재실행 23건도 통과했으며 전체 건수에 중복 집계하지 않았습니다.
+
+### Phase 6-3 증거 보존 시험 실행
+
+전체 회귀는 물리 대조 DB의 포트를 PAYOUT_TEST_CONTROL_PORT로 설정한 뒤, [HANDOFF의 N03·N04 실행 절차](HANDOFF.md#phase-6-3-n03n04-추가-보완)에 따라 run-evidence-tests.py로 실행합니다. 이 실행 도구는 금융 증거를 남기는 시험을 매 실행별 전용 스키마로 분리하고, 실제 행 덤프와 JUnit XML을 저장소 외부에 보존합니다.
