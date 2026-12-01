@@ -10,11 +10,16 @@ import org.springframework.core.io.ClassPathResource;
 /** 기존 수신 이체의 입출금 쌍을 확인한 다음 UUID 인덱스를 교체한다. */
 public class V9__enforce_account_entry_uuid_type_uniqueness extends BaseJavaMigration {
 
+    /** MySQL의 ALTER TABLE은 암시적으로 커밋하므로 Flyway 트랜잭션 밖에서 실행한다. */
     @Override
     public boolean canExecuteInTransaction() {
-        return false; // MySQL ALTER TABLE은 자체 커밋을 수행한다.
+        return false;
     }
 
+    /**
+     * 기존 원장에 입출금 쌍 이상이 있으면 인덱스 변경 전에 중단한다.
+     * 검증을 통과하면 같은 UUID에서 동일 거래 유형이 중복되지 않도록 제약을 교체한다.
+     */
     @Override
     public void migrate(Context context) throws Exception {
         String diagnostics = new ClassPathResource("db/diagnostics/account_entry_pair_anomalies.sql")

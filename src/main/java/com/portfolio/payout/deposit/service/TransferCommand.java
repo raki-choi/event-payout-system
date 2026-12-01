@@ -12,6 +12,7 @@ public record TransferCommand(
         LocalDate tranDate
 ) {
 
+    /** 계좌를 잠그기 전에 양쪽 계좌, 양수 금액, UUID, 업무일을 갖춘 이체 요청인지 확인한다. */
     public TransferCommand {
 
         Objects.requireNonNull(fromAccountNo);

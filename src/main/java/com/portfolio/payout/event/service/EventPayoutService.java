@@ -26,6 +26,7 @@ public class EventPayoutService {
     private final Clock clock;
     private final long dailyProductId;
 
+    /** 각 지급 단계의 독립 트랜잭션을 Spring 빈으로 호출할 수 있게 연결하고 서버 지정 일일 상품을 사용한다. */
     EventPayoutService(PayoutClaimService claims, PayoutRetryClaimService retryClaims, PayoutExecutionService execution,
                        PayoutFailureService failureRecorder, PayoutReconciliationService reconciliation, Clock clock,
                        @Value("${event-payout.daily-product-id}") long dailyProductId) {
@@ -38,7 +39,10 @@ public class EventPayoutService {
         this.dailyProductId = dailyProductId;
     }
 
-    /** 신뢰된 내부 호출자의 일일 지급 요청이나 같은 업무키의 기존 지급을 처리한다. */
+    /**
+     * 신뢰된 내부 호출자의 일일 지급 요청을 받는다. 확정 선점만 TX2로 진행한다.
+     * 기존 지급은 접수 시각과 상태를 기준으로 대사가 필요한지 판단한다.
+     */
     @Transactional(propagation = Propagation.NEVER)
     public PayoutClaimResult requestCheckIn(String customerNo) {
         requireCustomerNo(customerNo);
@@ -64,12 +68,13 @@ public class EventPayoutService {
         return executeClaimed(claim);
     }
 
-    /** 당일 업무키와 무관하게 고객이 지정한 기존 지급 시도를 다시 확인한다. */
+    /** 당일 업무키 조회를 거치지 않고 고객이 지정한 지급 ID와 UUID로 기존 시도를 대사한다. */
     @Transactional(propagation = Propagation.NEVER)
     public PayoutReconciliationResult recheckPayout(String customerNo, long payoutId, UUID targetUuid) {
         return reconciliation.reconcile(customerNo, payoutId, targetUuid, clock.instant(), null);
     }
 
+    /** 완료·실패 상태와 대기 시간이 만료된 처리 중 시도만 기존 지급 조회에서 TX4로 보낸다. */
     private boolean requiresReconciliation(PayoutClaimResult claim, Instant receivedAt) {
         return switch (claim.payoutStatus()) {
             case "COMPLETED", "FAILED" -> true;
@@ -79,7 +84,10 @@ public class EventPayoutService {
         };
     }
 
-    /** 신뢰된 내부 호출자가 기존 실패 시도를 지정한 고객 재거래 요청을 처리한다. */
+    /**
+     * 신뢰된 내부 호출자가 지정한 실패 시도를 대상으로 별도 재거래를 접수한다.
+     * 새 시도의 선점이 정상 커밋된 경우에만 TX2로 진행한다.
+     */
     @Transactional(propagation = Propagation.NEVER)
     public PayoutClaimResult requestRetry(String customerNo, long payoutId, UUID failedUuid) {
         requireCustomerNo(customerNo);
@@ -89,12 +97,14 @@ public class EventPayoutService {
         return executeClaimed(claimRetry(customerNo, payoutId, failedUuid, clock.instant()));
     }
 
+    /** 신뢰된 호출자가 넘긴 고객번호의 형식과 저장 길이를 확인한다. */
     private void requireCustomerNo(String customerNo) {
         if (customerNo == null || customerNo.isBlank() || customerNo.length() > 20) {
             throw new IllegalArgumentException("검증된 고객번호가 필요합니다.");
         }
     }
 
+    /** 재거래 선점 중 커밋 결과가 불명확하면 별도 조회로 새 UUID의 저장 여부를 확인한다. */
     private PayoutClaimResult claimRetry(String customerNo, long payoutId, UUID failedUuid, Instant receivedAt) {
         var write = new PayoutClaimWrite();
         try {
@@ -111,6 +121,7 @@ public class EventPayoutService {
         }
     }
 
+    /** 정상 커밋된 선점을 한 번 실행한다. 본문 오류와 전체 롤백이 확인된 호출만 실패 기록 경로로 보낸다. */
     private PayoutClaimResult executeClaimed(PayoutClaimResult claim) {
         if (claim.outcome() != PayoutClaimResult.Outcome.CLAIMED) {
             return claim;
@@ -128,6 +139,10 @@ public class EventPayoutService {
         }
     }
 
+    /**
+     * 계좌 원장을 먼저 확인하고 해당 UUID의 기록이 없으면 TX3에 실패 확정을 맡긴다.
+     * 원래 TX2 예외에 실패 기록 결과와 후처리 예외를 보존한다.
+     */
     private void recordFailure(PayoutExecutionException executionFailure) {
         var observation = new PayoutFailureService.CompletionObservation();
         try {
@@ -144,6 +159,10 @@ public class EventPayoutService {
         }
     }
 
+    /**
+     * 최초 선점의 업무키 경쟁 또는 커밋 결과 불명확을 원장 조회로 확인한다.
+     * 커밋 근거를 읽을 수 없으면 결과를 보류한다.
+     */
     private PayoutClaimResult recoverClaim(PayoutClaimAttempt attempt, RuntimeException failure, boolean duplicate) {
         if (attempt.candidateUuid() == null || (attempt.rolledBackBeforeCommit() && !duplicate)) {
             throw failure;
@@ -155,6 +174,7 @@ public class EventPayoutService {
         }
     }
 
+    /** MySQL 1062와 지급 업무키 제약명이 일치하는 경우만 동시 최초 선점의 충돌로 분류한다. */
     private boolean isBusinessKeyConflict(Throwable failure) {
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
             if (cause instanceof ConstraintViolationException violation

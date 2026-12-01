@@ -24,6 +24,7 @@ class PayoutEligibilityPolicy {
     private final EventMainRepository events;
     private final EventProductRepository products;
 
+    /** 지급 자격과 실제 출금·수취계좌를 확인하는 원장 저장소를 연결한다. */
     PayoutEligibilityPolicy(CustomerRepository customers, AccountRepository accounts,
                             EventMainRepository events, EventProductRepository products) {
         this.customers = customers;
@@ -32,6 +33,10 @@ class PayoutEligibilityPolicy {
         this.products = products;
     }
 
+    /**
+     * 최초 요청의 접수 시간과 현재 지급 자격을 검증하고 서버에서 계좌와 금액 상한을 정한다.
+     * 수취계좌는 고객의 활성 계좌 중 계좌번호가 문자열 순으로 가장 앞선 값으로 고정한다.
+     */
     EligiblePayout verify(PayoutClaimAttempt attempt) {
         verifyWindow(attempt.businessTime());
         EventProduct product = activeDailyProduct(attempt.productId());
@@ -53,6 +58,10 @@ class PayoutEligibilityPolicy {
                 creditAccount, product.getPayoutMaxAmount());
     }
 
+    /**
+     * 최초 지급의 이벤트와 양쪽 계좌를 지금도 사용할 수 있는지 다시 확인한다.
+     * 자격이 유효하면 기존 지급 조건을 그대로 사용한다.
+     */
     void verifyRetry(EventPayout payout, LocalDateTime receivedAtUtc) {
         EventProduct product = activeDailyProduct(payout.getEventProductId());
         EventMain event = operatingEvent(product.getEventId(), receivedAtUtc);
@@ -69,18 +78,21 @@ class PayoutEligibilityPolicy {
                 .orElseThrow(() -> new IllegalArgumentException("기존 수취계좌를 사용할 수 없습니다."));
     }
 
+    /** 신규 지급과 재거래는 KST 23시 56분 전까지 접수한다. */
     static void verifyWindow(LocalDateTime businessTime) {
         if (!businessTime.toLocalTime().isBefore(CHECK_IN_CUTOFF)) {
             throw new IllegalArgumentException("일일 출석체크 접수 마감 시간입니다.");
         }
     }
 
+    /** 서버가 지정한 상품이 활성 일일 지급 상품인지 확인한다. */
     private EventProduct activeDailyProduct(long productId) {
         return products.findById(productId)
                 .filter(p -> "ACTIVE".equals(p.getProductStatus()) && "DAILY".equals(p.getPayoutCycle()))
                 .orElseThrow(() -> new IllegalArgumentException("활성 일일 지급 상품이 아닙니다."));
     }
 
+    /** 활성 이벤트의 UTC 운영 구간에서 시작은 포함하고 종료는 제외해 지급 자격을 판단한다. */
     private EventMain operatingEvent(long eventId, LocalDateTime now) {
         EventMain event = events.findById(eventId)
                 .orElseThrow(() -> new IllegalArgumentException("지급 이벤트가 존재하지 않습니다."));
@@ -91,11 +103,13 @@ class PayoutEligibilityPolicy {
         return event;
     }
 
+    /** 활성 고객 원장만 신규 지급과 재거래의 지급 대상으로 인정한다. */
     private Customer activeCustomer(String customerNo) {
         return customers.findById(customerNo).filter(c -> "ACTIVE".equals(c.getStatus()))
                 .orElseThrow(() -> new IllegalArgumentException("활성 고객이 아닙니다."));
     }
 
+    /** 이벤트 설정의 출금계좌가 계좌 원장에 존재하는지 확인하고 저장된 식별자를 사용한다. */
     private String eventDebitAccount(EventMain event) {
         return accounts.findStoredAccountNo(event.getEventAccount())
                 .orElseThrow(() -> new IllegalArgumentException("출금계좌가 존재하지 않습니다."));

@@ -30,6 +30,7 @@ class PayoutFailureService {
     private final AccountEntryRepository entries;
     private final Clock clock;
 
+    /** TX3에서 지급 마스터와 상태 이력을 보존하며 계좌 원장의 미지급 근거를 확인할 저장소를 연결한다. */
     PayoutFailureService(EventPayoutRepository payouts, EventPayoutHistoryRepository history,
                          AccountEntryRepository entries, Clock clock) {
         this.payouts = payouts;
@@ -38,11 +39,16 @@ class PayoutFailureService {
         this.clock = clock;
     }
 
+    /** TX2 종료 뒤 별도 읽기 트랜잭션에서 같은 UUID의 자금 이동 흔적을 찾는다. */
     @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, readOnly = true, timeout = 60)
     public boolean hasPaymentEvidence(UUID uuid) {
         return entries.existsByTranUuid(uuid);
     }
 
+    /**
+     * 이번 TX2의 전체 롤백이 확인된 뒤 TX3에서 마스터를 잠근다.
+     * 현재 시도와 처리 이력이 일치하고 계좌 원장 흔적이 없을 때만 FAILED와 새 상태 이력을 함께 확정한다.
+     */
     @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, timeout = 60)
     public PayoutExecutionException.FailureRecordOutcome recordFailure(
             PayoutExecutionException executionFailure, CompletionObservation observation) {
@@ -75,6 +81,7 @@ class PayoutFailureService {
         return RECORDED;
     }
 
+    /** 확정 롤백의 원인을 원장에 저장할 제한된 오류 코드와 설명으로 변환한다. */
     private FailureDetails failureDetails(PayoutExecutionException.Reason reason) {
         return switch (reason) {
             case DEADLOCK -> new FailureDetails("MYSQL_1213", "지급 실행 중 데드락으로 TX2를 롤백했습니다.");
@@ -90,11 +97,13 @@ class PayoutFailureService {
         private boolean writesReadyForCommit;
         private int status = STATUS_UNKNOWN;
 
+        /** TX3 종료 콜백의 상태를 보존해 쓰기 진행 시점과 함께 판정한다. */
         @Override
         public void afterCompletion(int status) {
             this.status = status;
         }
 
+        /** 쓰기 시작 후 커밋 가능한 시점에 도달했거나 롤백을 확인하지 못한 오류의 기록 결과를 보류한다. */
         boolean outcomeUnknown() {
             return writesStarted && (writesReadyForCommit || status != STATUS_ROLLED_BACK);
         }
