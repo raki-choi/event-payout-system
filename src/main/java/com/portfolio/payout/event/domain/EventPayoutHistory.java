@@ -83,15 +83,13 @@ public class EventPayoutHistory {
     @Column(name = "updated_datetime", nullable = false, updatable = false)
     private LocalDateTime updatedDatetime;
 
+    /** JPA가 저장된 지급 상태 이력을 복원할 때 사용한다. */
     protected EventPayoutHistory() {
-        // JPA 기본 생성자
     }
 
     /**
-     * 현재 마스터의 지급 시도 값(UUID/거래일/업무키)을 불변 스냅샷으로 복사한다.
-     * TX1에서 먼저 마스터를 saveAndFlush한 후 호출해야 한다.
-     * TX2 및 TX3의 상태 이벤트는 이 팩토리를 이용하되, 호출자가
-     * 마스터 배타적 잠금·상태 전이·순번 발급을 별도로 관리해야 한다.
+     * 저장된 마스터의 현재 UUID, 업무일, 업무키를 새 상태 이력에 복사한다.
+     * 최초 이력을 만들기 전에 마스터 ID가 생성되어야 한다. 후속 이력은 마스터 잠금 아래 채번한다.
      */
     public static EventPayoutHistory fromPayout(
             EventPayout payout,
@@ -139,6 +137,7 @@ public class EventPayoutHistory {
         return history;
     }
 
+    /** 선택적인 오류 정보가 원장 컬럼 길이 한도를 넘지 않는지 확인한다. */
     private static String validateLength(String value, int maxLength, String name) {
         if (value != null && value.length() > maxLength) {
             throw new IllegalArgumentException(name + " 길이가 " + maxLength + "자를 초과합니다.");
@@ -146,6 +145,7 @@ public class EventPayoutHistory {
         return value;
     }
 
+    /** 필수 처리 주체 식별자가 비어 있거나 저장 한도를 넘으면 이력 생성을 중단한다. */
     private static String requireText(String value, String name, int maxLength) {
         if (value == null || value.isBlank() || value.length() > maxLength) {
             throw new IllegalArgumentException(name + "는 1~" + maxLength + "자의 필수값입니다.");
@@ -153,20 +153,36 @@ public class EventPayoutHistory {
         return value;
     }
 
+    /** 개별 상태 이벤트의 원장 행 ID다. */
     public Long getPayoutHistoryId() { return payoutHistoryId; }
+    /** 재거래에서도 유지하는 최초 지급 업무일이다. */
     public LocalDate getTranDate() { return tranDate; }
+    /** 이 이벤트가 속한 지급 마스터의 식별자다. */
     public Long getPayoutId() { return payoutId; }
+    /** 같은 지급 마스터에서 실제 시도를 구분하는 번호다. 재거래마다 증가한다. */
     public Integer getAttemptNo() { return attemptNo; }
+    /** 이 상태 이벤트가 속한 지급 시도를 계좌 원장과 연결하는 식별자다. */
     public UUID getTranUuid() { return tranUuid; }
+    /** 같은 UUID 안에서 발생한 상태 이벤트의 순번이다. */
     public Integer getTranSeq() { return tranSeq; }
+    /** 이 이벤트를 추가했을 때 기록한 지급 상태다. */
     public String getTranStatus() { return tranStatus; }
+    /** 실패나 검토 격리의 저장된 오류 코드다. 사유가 없는 이력에서는 null이다. */
     public String getErrorCode() { return errorCode; }
+    /** 실패 또는 운영 검토의 사유를 설명하는 메시지다. 사유가 없는 이력에서는 null이다. */
     public String getErrorMessage() { return errorMessage; }
+    /** 업무키 대사를 위해 마스터에서 복사한 고객 번호다. */
     public String getCustomerNo() { return customerNo; }
+    /** 업무키 대사를 위해 마스터에서 복사한 상품 식별자다. */
     public Long getEventProductId() { return eventProductId; }
+    /** 업무키 대사를 위해 마스터에서 복사한 지급 기간키다. */
     public String getPayoutPeriodKey() { return payoutPeriodKey; }
+    /** 이 상태 이벤트를 발생시킨 주체의 유형이다. */
     public String getProcessedByType() { return processedByType; }
+    /** 같은 처리 주체 유형 안에서 고객이나 처리 경로를 식별하는 값이다. */
     public String getProcessedById() { return processedById; }
+    /** 이 상태 이벤트를 기록한 UTC 시각이다. */
     public LocalDateTime getCreatedDatetime() { return createdDatetime; }
+    /** 추가 전용 이력의 수정 시각 필드다. 생성 시각과 같은 값으로 초기화한다. */
     public LocalDateTime getUpdatedDatetime() { return updatedDatetime; }
 }

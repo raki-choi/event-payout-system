@@ -25,6 +25,7 @@ class PayoutExecutionService {
     private final DepositTransferService transfers;
     private final Clock clock;
 
+    /** 잠금으로 보호되는 지급 원장과 같은 트랜잭션에 참여하는 계좌이체 서비스를 연결한다. */
     PayoutExecutionService(EventPayoutRepository payouts, EventPayoutHistoryRepository history,
                            DepositTransferService transfers, Clock clock) {
         this.payouts = payouts;
@@ -33,6 +34,10 @@ class PayoutExecutionService {
         this.clock = clock;
     }
 
+    /**
+     * 마스터를 잠근 뒤 선점된 UUID와 시도 이력을 다시 확인한다.
+     * 계좌 잔액·입출금 원장·완료 마스터·완료 이력을 같은 TX2에서 확정한다.
+     */
     @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, timeout = 60)
     public PayoutClaimResult execute(PayoutClaimResult claim, CompletionObservation observation) {
         TransactionSynchronizationManager.registerSynchronization(observation);
@@ -67,13 +72,14 @@ class PayoutExecutionService {
         private boolean bodyCompleted;
         private int status = STATUS_UNKNOWN;
 
+        /** TX2 종료 콜백의 상태를 보존해 본문 예외와 커밋 단계 오류를 구분할 수 있게 한다. */
         @Override
         public void afterCompletion(int status) {
             this.status = status;
         }
 
+        /** 본문이 끝나기 전에 롤백된 경우만 이번 TX2의 전체 롤백 확정으로 본다. */
         boolean rolledBackBeforeCommit() {
-            // 본문이 끝난 뒤 발생한 커밋 단계 예외는 콜백만으로 미지급을 확정하지 않는다.
             return !bodyCompleted && status == STATUS_ROLLED_BACK;
         }
     }

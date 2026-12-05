@@ -23,13 +23,16 @@ public class Customer {
     @Column(name = "updated_datetime", nullable = false)
     private LocalDateTime updatedDatetime;  //수정날짜
 
+    /** JPA가 고객 원장 행을 복원할 때 사용한다. */
     protected Customer() {
     }
 
+    /** 계좌 소유권과 지급 업무키에 쓰는 고객 번호다. */
     public String getCustomerNo() {
         return customerNo;
     }
 
+    /** 지급 자격을 판단할 때 사용하는 고객 원장의 상태 코드다. */
     public String getStatus() {
         return status;
     }

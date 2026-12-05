@@ -34,6 +34,7 @@ class PayoutRetryClaimService {
     private final AccountEntryRepository entries;
     private final PayoutEligibilityPolicy eligibility;
 
+    /** 재선점 전에 기존 시도의 미지급과 원장 정합성, 현재 지급 자격을 다시 확인할 의존성을 연결한다. */
     PayoutRetryClaimService(EventPayoutRepository payouts, EventPayoutHistoryRepository history,
                             AccountEntryRepository entries, PayoutEligibilityPolicy eligibility) {
         this.payouts = payouts;
@@ -42,6 +43,10 @@ class PayoutRetryClaimService {
         this.eligibility = eligibility;
     }
 
+    /**
+     * 실패한 현재 시도의 미지급과 자격을 잠금 아래 재검증한다.
+     * 기존 지급 조건을 재사용하며 새 UUID·시도번호와 최초 이력을 독립 TX1에서 함께 확정한다.
+     */
     @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, timeout = 60)
     public PayoutClaimResult claim(String customerNo, long payoutId, UUID failedUuid, Instant receivedAt,
                                   PayoutClaimWrite write) {
@@ -66,6 +71,7 @@ class PayoutRetryClaimService {
         return PayoutClaimResult.from(CLAIMED, payout, nextAttemptNo);
     }
 
+    /** 재선점 결과가 불명확하면 별도 읽기 트랜잭션에서 고객, 후보 UUID, 시도번호의 최초 이력을 확인한다. */
     @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED, readOnly = true, timeout = 60)
     public PayoutClaimResult findRecordedClaim(String customerNo, long payoutId, PayoutClaimWrite write) {
         return payouts.findById(payoutId)
@@ -77,6 +83,7 @@ class PayoutRetryClaimService {
                 .orElseGet(() -> PayoutClaimResult.pendingRetry(payoutId, write));
     }
 
+    /** 잠근 마스터의 모든 이전 시도가 연속된 번호의 FAILED이고 자금 이동 흔적이 없음을 확인한 뒤 다음 시도번호를 정한다. */
     private int nextAttemptNo(EventPayout payout) {
         var attempts = history.findByPayoutIdOrderByPayoutHistoryIdAsc(payout.getPayoutId()).stream()
                 .collect(Collectors.groupingBy(EventPayoutHistory::getAttemptNo, TreeMap::new, Collectors.toList()));
@@ -106,6 +113,7 @@ class PayoutRetryClaimService {
         return expectedAttempt;
     }
 
+    /** 과거 시도와 마스터의 대응을 확인할 수 없을 때 재선점을 거절하는 예외를 만든다. */
     private IllegalStateException inconsistentHistory() {
         return new IllegalStateException("재거래에 필요한 기존 지급 이력이 일치하지 않습니다.");
     }

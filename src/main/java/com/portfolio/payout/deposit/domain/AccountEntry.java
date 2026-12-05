@@ -56,11 +56,11 @@ public class AccountEntry {
     @Column(name = "updated_datetime", nullable = false)
     private LocalDateTime updatedDatetime;
 
-    // ① JPA 전용 기본 생성자
+    /** JPA가 수신 거래내역을 복원할 때 사용한다. */
     protected AccountEntry() {
     }
 
-    //생성자
+    /** 한쪽 계좌의 입출금 내역을 만든다. 같은 이체의 두 내역이 UUID를 공유하고 각 계좌에서 별도로 채번된다. */
     public AccountEntry(
             String accountNo,
             LocalDate tranDate,
@@ -82,43 +82,52 @@ public class AccountEntry {
         this.updatedDatetime = now;
     }
 
-    //GET
+    /** 한쪽 계좌 거래내역을 식별하는 원장 행 ID다. */
     public Long getEntryId() {
         return entryId;
     }
 
+    /** 이 입출금 내역이 반영된 계좌의 번호다. */
     public String getAccountNo() {
         return accountNo;
     }
 
+    /** 계좌별 순번과 기간 조회의 기준이 되는 거래 업무일이다. */
     public LocalDate getTranDate() {
         return tranDate;
     }
 
+    /** 같은 계좌와 업무일 내에서 이 거래를 구분하는 순번이다. */
     public Integer getTranSeq() {
         return tranSeq;
     }
 
+    /** 같은 UUID 안에서 출금과 입금 내역을 구분하는 유형이다. */
     public String getTranType() {
         return tranType;
     }
 
+    /** 출금은 음수, 입금은 양수로 기록한 잔액 변동액이다. */
     public Long getTranAmount() {
         return tranAmount;
     }
 
+    /** 이 내역에 기록된 계좌 소유 고객 번호다. */
     public String getCustomerNo() {
         return customerNo;
     }
 
+    /** 이체의 출금과 입금 내역을 연결하고 대사에 사용하는 식별자다. */
     public UUID getTranUuid() {
         return tranUuid;
     }
 
+    /** 업무일과 별도로 저장한 거래내역 생성 시각이다. */
     public LocalDateTime getCreatedDatetime() {
         return createdDatetime;
     }
 
+    /** 거래내역에 저장된 수정 시각이다. 생성 시각과 같은 값으로 초기화한다. */
     public LocalDateTime getUpdatedDatetime() {
         return updatedDatetime;
     }

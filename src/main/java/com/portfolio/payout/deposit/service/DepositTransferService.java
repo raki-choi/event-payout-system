@@ -25,6 +25,7 @@ public class DepositTransferService {
     private final AccountRepository accountRepository;
     private final AccountEntryRepository entryRepository;
 
+    /** 잔액과 거래내역을 같은 트랜잭션에서 처리할 계좌·거래내역 저장소를 연결한다. */
     public DepositTransferService(
             AccountRepository accountRepository,
             AccountEntryRepository entryRepository
@@ -33,33 +34,31 @@ public class DepositTransferService {
         this.entryRepository = entryRepository;
     }
 
-    // 금융거래 전체 처리
+    /**
+     * 두 계좌의 잔액 변경과 입출금 원장 쌍을 하나의 트랜잭션에 기록한다.
+     * 지급 TX2에서 호출하면 해당 트랜잭션에 참여해 지급완료 기록까지 함께 확정된다.
+     */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void transfer(TransferCommand command) {
 
-        // 1. 출금·입금 계좌 잠금
         Map<String, Account> accounts = lockAccounts(command);
 
         Account fromAccount = accounts.get(command.fromAccountNo());
         Account toAccount = accounts.get(command.toAccountNo());
 
-        // 2. 중복거래 검증
         validateDuplicateTransaction(command.tranUuid());
 
         LocalDateTime now =
                 LocalDateTime.now(Clock.systemUTC());
 
-        // 3. ACCOUNTS 잔액 변경
-        fromAccount.withdraw(command.amount(), now);    //지급
-        toAccount.deposit(command.amount(), now);       //입금
+        fromAccount.withdraw(command.amount(), now);
+        toAccount.deposit(command.amount(), now);
 
-        // 4. ACCOUNT_ENTRIES 거래내역 처리
         saveAccountEntries(fromAccount, toAccount, command, now);
 
-        // 정상 종료 시 전체 COMMIT
     }
 
-    // 계좌번호 오름차순 정렬 및 잠금
+    /** 서로 반대 방향의 이체도 같은 순서로 잠그도록 두 계좌를 계좌번호 오름차순으로 잠근다. */
     private Map<String, Account> lockAccounts(
             TransferCommand command
     ) {
@@ -81,7 +80,7 @@ public class DepositTransferService {
         return accounts;
     }
 
-    // 개별 계좌 배타적 잠금
+    /** 참여 계좌가 존재하고 쓰기 잠금을 확보한 경우에만 잔액 처리로 진행한다. */
     private Account lockAccount(String accountNo) {
         return accountRepository
                 .findByAccountNoForUpdate(accountNo)
@@ -92,21 +91,26 @@ public class DepositTransferService {
                 );
     }
 
-    // 금융거래 UUID 중복 확인
+    /**
+     * 이미 원장에 기록된 이체를 잔액 변경 전에 걸러낸다.
+     * 서로 다른 계좌 쌍에서 같은 UUID로 경쟁하면 원장의 UNIQUE 제약으로 최종 충돌을 감지한다.
+     */
     private void validateDuplicateTransaction(UUID tranUuid) {
         if (entryRepository.existsByTranUuid(tranUuid)) {
             throw new TransferConflictException(TransferConflictException.Reason.DUPLICATE_UUID, null);
         }
     }
 
-    // 수신거래내역 처리
+    /**
+     * 잠근 각 계좌에서 순번을 채번하고 한 UUID에 출금 음수·입금 양수 내역을 기록한다.
+     * 두 행을 flush해 원장 제약 위반을 이체 경계에서 분류한다.
+     */
     private void saveAccountEntries(
             Account fromAccount,
             Account toAccount,
             TransferCommand command,
             LocalDateTime now
     ) {
-        // 계좌별 거래순번 발급
         int fromSeq = nextTranSeq(
                 fromAccount.getAccountNo(),
                 command.tranDate()
@@ -117,7 +121,6 @@ public class DepositTransferService {
                 command.tranDate()
         );
 
-        // 출금 거래내역
         AccountEntry debit = createEntry(
                 fromAccount,
                 command,
@@ -127,7 +130,6 @@ public class DepositTransferService {
                 now
         );
 
-        // 입금 거래내역
         AccountEntry credit = createEntry(
                 toAccount,
                 command,
@@ -144,6 +146,10 @@ public class DepositTransferService {
         }
     }
 
+    /**
+     * MySQL 중복 키의 실제 제약명으로 UUID 충돌과 계좌별 순번 충돌을 구분한다.
+     * 기타 무결성 오류는 기존 예외를 전달한다.
+     */
     private RuntimeException classifyLedgerConflict(DataIntegrityViolationException failure) {
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
             if (cause instanceof ConstraintViolationException violation
@@ -162,7 +168,7 @@ public class DepositTransferService {
         return failure;
     }
 
-    // 계좌별·거래일자별 다음 순번 조회
+    /** 잠근 계좌의 업무일별 최대 순번에서 다음 값을 발급한다. 정수 범위를 넘으면 발급을 중단한다. */
     private int nextTranSeq(
             String accountNo,
             LocalDate tranDate
@@ -175,7 +181,7 @@ public class DepositTransferService {
         return Math.addExact(maxSeq, 1);
     }
 
-    // 거래내역 Entity 생성
+    /** 계좌 소유자와 이체 식별 정보를 함께 기록해 대사에서 각 입출금 내역을 원거래와 맞춰 볼 수 있게 한다. */
     private AccountEntry createEntry(
             Account account,
             TransferCommand command,

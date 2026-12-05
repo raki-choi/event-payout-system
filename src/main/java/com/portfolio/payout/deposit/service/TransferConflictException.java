@@ -9,6 +9,7 @@ public final class TransferConflictException extends IllegalStateException {
 
     private final Reason reason;
 
+    /** 호출자가 원장 충돌 유형을 구분할 수 있도록 분류된 사유와 원인 예외를 보존한다. */
     TransferConflictException(Reason reason, Throwable cause) {
         super(switch (reason) {
             case DUPLICATE_UUID -> "이미 처리된 거래번호입니다.";
@@ -17,6 +18,7 @@ public final class TransferConflictException extends IllegalStateException {
         this.reason = reason;
     }
 
+    /** UUID 중복과 계좌별 거래순번 중복을 구분하는 사유다. */
     public Reason getReason() {
         return reason;
     }

@@ -30,11 +30,15 @@ public class PayoutReconciliationService {
 
     private final PayoutReconciliationTransaction transaction;
 
+    /** TX4의 커밋·롤백을 마친 뒤 판정할 수 있게 별도 트랜잭션 빈을 연결한다. */
     PayoutReconciliationService(PayoutReconciliationTransaction transaction) {
         this.transaction = transaction;
     }
 
-    /** 신뢰된 내부 호출자가 확인한 고객과 재확인할 기존 지급 시도를 전달한다. */
+    /**
+     * 신뢰된 내부 호출자의 대사 요청을 별도 TX4에 전달한다.
+     * 최초 NOWAIT 경합과 전체 롤백이 확인된 경우만 PAYOUT_BUSY를 반환한다.
+     */
     @Transactional(propagation = Propagation.NEVER)
     public PayoutReconciliationResult reconcile(String customerNo, long payoutId, UUID targetUuid,
                                                 Instant receivedAt, Integer expectedAttemptNo) {
@@ -60,6 +64,10 @@ public class PayoutReconciliationService {
         }
     }
 
+    /**
+     * 원인과 JDBC 연결 예외를 살펴 MySQL 3572를 확인한다.
+     * 다른 SQL 오류나 연결 오류, 억제된 예외가 섞이면 단순 경합 판정을 보류한다.
+     */
     private boolean isMysqlNowaitContention(Throwable failure) {
         var pending = new ArrayDeque<Throwable>();
         var seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());

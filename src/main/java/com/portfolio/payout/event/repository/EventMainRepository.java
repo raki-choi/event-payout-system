@@ -8,11 +8,11 @@ import java.util.List;
 
 public interface EventMainRepository extends JpaRepository<EventMain, Long> {
 
-    // INDEX01: 부서 + 이벤트 유형 + 연도 + 상태 조회
+    /** 운영 부서, 유형, 기준 연도, 상태가 모두 일치하는 이벤트를 찾는다. */
     List<EventMain> findByEventDeptCodeAndEventTypeAndEventYearAndEventStatus(
             String eventDeptCode, String eventType, Integer eventYear, String eventStatus
     );
 
-    // INDEX02: 이벤트 지급계좌별 조회
+    /** 같은 출금계좌에 연결된 이벤트를 조회한다. */
     List<EventMain> findByEventAccount(String eventAccount);
 }

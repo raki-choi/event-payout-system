@@ -12,6 +12,7 @@ public record PayoutReconciliationResult(
         Integer attemptNo,
         String payoutStatus
 ) {
+    /** 지급 마스터 잠금이 경합하면 고객에게 잠시 후 다시 요청하도록 안내한다. */
     public String customerMessage() {
         return outcome == Outcome.PAYOUT_BUSY ? "지급 처리 중입니다. 잠시 후 다시 시도해 주세요." : null;
     }
