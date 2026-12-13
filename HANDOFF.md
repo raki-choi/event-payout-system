@@ -22,7 +22,7 @@
 
 ## 1단계 격리 MySQL에서 통합 테스트 실행
 
-개발 환경은 `127.0.0.1:3307`, 검수 전용 환경은 `127.0.0.1:3308`을 사용한다. 단계별 실행은 [README의 격리 통합 테스트](README.md#격리-통합-테스트)와 [Phase 6-5 실행](#phase-6-5-증거-보존형-시험-실행)을 따른다. Java 21, Python 3.11 이상, 고정 MySQL 8.4.13.1 이미지 및 검수 전용 자격·표식이 필요하다.
+현재 테스트 환경 구성과 실행 절차는 [TESTING.md](TESTING.md)를 참조한다.
 
 과거 2026-11-28 Linux amd64 검증에서는 빈 테스트 환경에 Flyway V1~V7이 적용됐다. 8.4.13.0 테스트 볼륨을 8.4.13.1로 기동한 뒤 완료 지급, 양쪽 잔액, 원장, 지급 이력 및 Flyway 이력이 동일했고 해당 형상의 244건과 신규 8건이 통과했다.
 
@@ -42,7 +42,7 @@ V9의 복합 UNIQUE는 일반 이체와 지급 TX2가 공유하는 계좌원장�
 
 ## Phase 5 README와 테스트 환경 복구
 
-[README.md](README.md)의 격리 환경 명령으로 Linux amd64의 새 체크아웃에서 빈 테스트 DB에 V1–V9를 적용했습니다. 전체 271건과 UUID·TCP 대표 시험 6건이 통과했습니다. 대표 시험은 전체 회귀에서 다시 실행한 사례입니다. 루트 `df`는 빌드와 문서에서 참조가 없는 과거 diff 사본으로 정리했습니다.
+당시 README의 격리 환경 명령으로 Linux amd64의 새 체크아웃에서 빈 테스트 DB에 V1–V9를 적용했습니다. 전체 271건과 UUID·TCP 대표 시험 6건이 통과했습니다. 대표 시험은 전체 회귀에서 다시 실행한 사례입니다. 루트 `df`는 빌드와 문서에서 참조가 없는 과거 diff 사본으로 정리했습니다.
 
 같은 셸에서 Compose 프로젝트를 전환하면 셸에 export한 값이 `--env-file`의 값보다 우선합니다. 기존 테스트 볼륨을 이어 쓸 때는 그 볼륨의 원래 자격정보와 인스턴스 표식을 사용하고, 다른 프로젝트의 자격정보가 셸에 남아 있으면 해제한 뒤 재기동합니다. 이번 복구에서는 원래 테스트 볼륨, 서버 UUID, 적용 이력과 합성 지급 스냅샷을 대조했습니다.
 
@@ -181,19 +181,7 @@ Python 3.11 이상과 Docker Compose 환경에서 새 주 인스턴스 및 V7 �
 
 ## Phase 6-5 증거 보존형 시험 실행
 
-새 실행마다 `ordinary`(롤백 기반 Repository 및 기본 연결), `transfer`, `tx1`–`tx4`, `safety`, `probea`, `probeb` 스키마와 서로 다른 전용 계정을 구성한다. 업무용 실제 커밋은 해당 클래스 그룹에 남는다. 각 시험의 고객·계좌·상품·UUID가 분리되며 보존 행을 다음 실행의 데이터로 재사용하지 않는다. 실제 물리 프록시 검증은 두 서버의 공통 부트스트랩 계정과 표식을 확인하고 독립 UUID를 비교한다.
-
-새 검수용 Compose 프로젝트와 전용 Volume에서 주 인스턴스를 시작한다. 전체 회귀에는 같은 고정 이미지로 별도 프로젝트·Volume의 물리 대조 인스턴스를 시작한다. 예를 들어 대조용 포트 override 파일에서 `services.mysql-test.ports`에 `!override ["127.0.0.1:3318:3306"]`을 지정한다. 두 인스턴스에 같은 검수 전용 부트스트랩 자격과 표식을 적용한다. [Phase 6-1에 기록한 대조 데이터 준비](#phase-6-1-검증-및-인수인계)처럼 별도 서버의 UUID를 확인하고 대조 스키마에 Flyway V1–V7과 양성 계좌·원장을 준비한다. 대조용 준비 코드는 Phase 6-4 및 Phase 6-5 검수 증거의 `SeedProxyControl.java`를 참조한다.
-
-```bash
-export PAYOUT_TEST_CONTROL_PORT=3318
-primary=$(docker compose --env-file .env.test -f compose.test.yaml ps -q mysql-test)
-python3 docker/test-mysql/run-evidence-tests.py --container "$primary" --output /절대경로/검수/full
-```
-
-영향 범위를 재실행하려면 새 출력 경로를 지정하고 끝에 `-- --tests '*EvidenceMysqlIsolationIntegrationTest' --tests '*PhysicalMysqlProxyIntegrationTest'`처럼 필터를 전달한다. 필터를 생략한 전체 실행에는 물리 대조 포트가 필요하다. JUnit XML, 메서드·매개변수 호출 ID, 로그와 스키마별 SQL 덤프를 외부 경로에 저장한다. `lifecycle.json`은 실행 결과와 증거 저장 여부를 따로 기록한다. Gradle의 0 종료와 별개로 실패·오류·건너뜀 및 필수 ID의 누락·중복을 판정한다.
-
-성공·실패·오류·건너뜀·중단 이후에도 커밋된 행과 신규 스키마·계정이 보존된다. 접속 대상과 소유권이 맞지 않거나, 연결 종료와 증거 저장을 확인하지 못하면 해당 상태를 기록한다. 이전 검수 및 개발 DB와 Volume의 수명은 별개다. 독립 재검수 이전까지 Quality Gate는 HOLD다.
+현행 테스트 환경 준비, 물리 대조 DB 조건, 실행 명령 및 증적 보존 절차는 [TESTING.md](TESTING.md)에서 관리한다. 당시의 완료 기준과 검수 판정은 다음 절에 남긴다.
 
 ### Phase 6-5 자체 검증 및 완료 기준
 
@@ -202,3 +190,19 @@ B안 구조 단순화로 행·스키마·계정 자동 삭제를 폐지했다. �
 기존 332건 중 승인된 정리 전용 59건을 제외하고 환경 안전성 8건과 TX4 금융 검증 2건을 추가했다. 검수한 실행 형상 `884f3426b500fa2ac3c0c39a9214cb3eaac18cb3`의 전체 283건과 별도 영향 범위 61건은 서로 다른 실행 ID에서 통과했다. 두 실행 모두 실패·오류·건너뜀·필수 시험 누락 0건이며, 별도 MySQL 두 인스턴스의 로컬 소켓 관리 경로와 실제 물리 MySQL TCP 프록시를 검증했다.
 
 Docker 정상 관리 경로는 저장 공간 제약으로 미검증이다. 2026-11-30 사용자 승인으로 프로젝트 최종 완료 필수 조건에서 제외했으며, 위 Docker 실행 절차는 선택적 후속 검증에 사용한다. 금융 검증과 환경 안전성 기준은 유지한다. 병합 형상의 최종 독립 검수는 별도 수행할 예정이며 그때까지 Quality Gate는 HOLD다.
+
+## 이전 README 검수 기록
+
+아래는 README 개편 전에 기록한 당시 형상과 검증 결과다. 현행 실행 절차는 [TESTING.md](TESTING.md)를 참조한다.
+
+| 기준 형상 | 실행과 결과 |
+| --- | --- |
+| 초기 독립 재검수 `3758328` | 기존 244건 통과. 별도 재현에서 테스트 데이터 삭제, 오래된 계좌 잔액 사용, 일반 이체 UUID 중복을 확인했습니다. |
+| Phase 4 병합 `8b91ad1` 기준 README 재현 | 빈 테스트 볼륨에 Flyway V1–V9 적용 성공. 전체 **271건 통과**(실패·오류·건너뜀 0). UUID 대표 2건과 TCP 대표 4건을 별도 실행해 모두 통과했습니다. |
+
+README 재현은 2026-11-28 Linux amd64에서 Temurin 21.0.13.1, Gradle 9.8.2, Docker 29.9.2, Compose 2.40.3으로 실행했습니다. Windows·macOS 명령은 환경별 실행 예시입니다. 대표 시험은 전체 회귀에 포함된 사례를 다시 실행한 결과입니다. [README 재현 기준 커밋](https://github.com/raki-choi/event-payout-system/commit/8b91ad118d495a89cb5694c147f5b6759f2efebc)
+
+- F02에서 상품 PK 충돌 뒤 기존 완료 지급 1건과 지급 이력·원장이 보존됐습니다. 잘못된 개발 DB 접속 및 전용 자격 누락은 마이그레이션 전에 차단했습니다. [Phase 1 결과](https://github.com/raki-choi/event-payout-system/pull/12)
+- F01에서 선행 이체 뒤 오래된 계좌로 시도한 후행 이체는 전체 롤백됐습니다. 세 계좌의 잔액은 90원·110원·100원, 총액 300원이며 선행 원장 2행이 남았습니다. [Phase 2 결과](https://github.com/raki-choi/event-payout-system/pull/13)
+- F03에서 서로 다른 계좌쌍의 동일 UUID가 실제 UNIQUE 인덱스에서 경합했습니다. 승자 원장 2행과 패자 계좌의 잔액·버전 보존을 확인했습니다. 같은 계좌쌍의 다른 UUID 6건은 원장 12행과 양쪽 계좌의 순번 1–6을 남겼습니다. [Phase 3 결과](https://github.com/raki-choi/event-payout-system/pull/14)
+- I01에서 TX2·TX3의 COMMIT 전달 전 단절과 성공 응답 유실을 실제 TCP에 주입했습니다. 독립 연결로 결과를 읽고, TX4가 완료된 지급은 `ALREADY_COMPLETED`, 확인된 미지급은 `RETRY_ALLOWED`로 판정함을 확인했습니다. [Phase 4 결과](https://github.com/raki-choi/event-payout-system/pull/15)
