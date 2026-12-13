@@ -1,13 +1,17 @@
 package com.portfolio.payout.testsupport;
 
+import com.portfolio.payout.EventPayoutSystemApplication;
 import java.sql.SQLException;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.dao.DataAccessException;
@@ -113,57 +117,77 @@ class TestIsolationIntegrationTest {
         assertThat(balance(jdbc, existing)).isEqualTo(600);
     }
 
-    /** 실패한 시험의 확정 행을 보존하고 동시에 실행하는 다른 스키마의 행과 권한을 보호한다. */
+    /**
+     * 별도 test 컨텍스트로 probea의 Flyway 적용을 마친 뒤 같은 키의 확정 행을 두 스키마에 만든다.
+     * 준비 트랜잭션의 COMMIT 이후에만 상대 작업의 준비를 알리고, 준비 실패는 최초 예외로 전달한다.
+     * 본문 장애 이후에도 safety 100원과 probea 500원 및 스키마별 접근 제한이 보존돼야 한다.
+     */
     @Test
     void failingTestPreservesCommittedRowsWhilePeerIsRunning() throws Exception {
         var jdbc = mysql.directJdbc();
-        var peerEnvironment = new MockEnvironment().withProperty("payout.test.evidence-group", "probea");
-        for (var key : new String[] {"PAYOUT_TEST_INSTANCE_TOKEN", "PAYOUT_TEST_APP_PASSWORD",
-                "PAYOUT_TEST_OBSERVER_PASSWORD", "PAYOUT_TEST_EVIDENCE_SERVER_UUID", "PAYOUT_TEST_EVIDENCE_RUN_ID",
-                "PAYOUT_TEST_EVIDENCE_PASSWORD_PROBEA", "PAYOUT_TEST_EVIDENCE_TOKEN"}) {
-            peerEnvironment.setProperty(key, System.getenv(key));
-        }
-        var peerMysql = new TestMysql(peerEnvironment);
-        var peerJdbc = peerMysql.directJdbc();
-        assertThatThrownBy(() -> {
-            try (var unexpected = java.sql.DriverManager.getConnection(
-                    "jdbc:mysql://" + TestMysql.HOST + ":" + TestMysql.PORT + "/" + mysql.schema(),
-                    "payout_ev_" + System.getenv("PAYOUT_TEST_EVIDENCE_RUN_ID") + "_safety",
-                    System.getenv("PAYOUT_TEST_EVIDENCE_PASSWORD_PROBEA"))) {
-                assertThat(unexpected.isClosed()).isFalse();
+        // Given: 다른 시험의 선행 실행 없이 검증된 접속 경로에서 V1~V9를 적용한다.
+        try (var peerContext = new SpringApplicationBuilder(EventPayoutSystemApplication.class,
+                TestMysqlConfiguration.class).profiles("test").web(WebApplicationType.NONE)
+                .properties("spring.main.banner-mode=off").run("--payout.test.evidence-group=probea")) {
+            var peerMysql = peerContext.getBean(TestMysql.class);
+            var peerJdbc = peerMysql.directJdbc();
+            assertThat(peerJdbc.queryForList(
+                    "SELECT version FROM flyway_schema_history WHERE success ORDER BY installed_rank", String.class))
+                    .containsExactly("1", "2", "3", "4", "5", "6", "7", "8", "9");
+            assertThatThrownBy(() -> {
+                try (var unexpected = java.sql.DriverManager.getConnection(
+                        "jdbc:mysql://" + TestMysql.HOST + ":" + TestMysql.PORT + "/" + mysql.schema(),
+                        "payout_ev_" + System.getenv("PAYOUT_TEST_EVIDENCE_RUN_ID") + "_safety",
+                        System.getenv("PAYOUT_TEST_EVIDENCE_PASSWORD_PROBEA"))) {
+                    assertThat(unexpected.isClosed()).isFalse();
+                }
+            }).isInstanceOfSatisfying(SQLException.class,
+                    failure -> assertThat(failure.getErrorCode()).isEqualTo(1045));
+            assertThat(peerMysql.schema()).isNotEqualTo(mysql.schema());
+            var sharedKey = key();
+            var ready = new CompletableFuture<Void>();
+            var finished = new CountDownLatch(1);
+            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                var peer = executor.submit(() -> {
+                    try {
+                        createCustomerAndAccount(peerJdbc, new CommittedFixtures(peerJdbc), sharedKey, 500);
+                        // create가 반환되면 독립 트랜잭션의 COMMIT이 끝난 상태다.
+                        ready.complete(null);
+                        assertThat(finished.await(10, TimeUnit.SECONDS)).isTrue();
+                        assertThat(balance(peerJdbc, sharedKey)).isEqualTo(500);
+                        return null;
+                    } catch (Exception | Error failure) {
+                        ready.completeExceptionally(failure);
+                        throw failure;
+                    }
+                });
+                try {
+                    try {
+                        // When: 준비 실패를 시간 초과로 바꾸지 않고 원인 예외와 함께 받는다.
+                        ready.get(10, TimeUnit.SECONDS);
+                        assertThat(accountCount(jdbc, sharedKey)).isZero();
+                        assertThatThrownBy(() -> {
+                            createCustomerAndAccount(jdbc, new CommittedFixtures(jdbc), sharedKey, 100);
+                            throw new IllegalStateException("본문 장애");
+                        }).hasMessage("본문 장애");
+                        assertThat(balance(jdbc, sharedKey)).isEqualTo(100);
+                        assertThatThrownBy(() -> jdbc.queryForObject(
+                                "SELECT COUNT(*) FROM " + peerMysql.schema() + ".accounts", Long.class))
+                                .isInstanceOf(DataAccessException.class);
+                    } finally {
+                        finished.countDown();
+                    }
+                    peer.get(10, TimeUnit.SECONDS);
+                } catch (Exception | Error failure) {
+                    // 취소 후 executor 종료가 상대 작업을 기다린 다음 컨텍스트를 닫는다.
+                    peer.cancel(true);
+                    throw failure;
+                }
             }
-        }).isInstanceOfSatisfying(SQLException.class,
-                failure -> assertThat(failure.getErrorCode()).isEqualTo(1045));
-        assertThat(peerMysql.schema()).isNotEqualTo(mysql.schema());
-        var sharedKey = key();
-        var ready = new CountDownLatch(1);
-        var finished = new CountDownLatch(1);
-        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            var peer = executor.submit(() -> {
-                createCustomerAndAccount(peerJdbc, new CommittedFixtures(peerJdbc), sharedKey, 500);
-                ready.countDown();
-                assertThat(finished.await(10, TimeUnit.SECONDS)).isTrue();
-                assertThat(balance(peerJdbc, sharedKey)).isEqualTo(500);
-                return null;
-            });
-            try {
-                assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
-                assertThat(accountCount(jdbc, sharedKey)).isZero();
-                assertThatThrownBy(() -> {
-                    createCustomerAndAccount(jdbc, new CommittedFixtures(jdbc), sharedKey, 100);
-                    throw new IllegalStateException("본문 장애");
-                }).hasMessage("본문 장애");
-                assertThat(balance(jdbc, sharedKey)).isEqualTo(100);
-                assertThatThrownBy(() -> jdbc.queryForObject(
-                        "SELECT COUNT(*) FROM " + peerMysql.schema() + ".accounts", Long.class))
-                        .isInstanceOf(DataAccessException.class);
-            } finally {
-                finished.countDown();
-            }
-            peer.get(10, TimeUnit.SECONDS);
+            // Then: 의도적인 본문 장애 뒤에도 두 독립 COMMIT의 결과를 확인한다.
+            assertThat(balance(jdbc, sharedKey)).isEqualTo(100);
+            assertThat(balance(peerJdbc, sharedKey)).isEqualTo(500);
         }
-        assertThat(balance(jdbc, sharedKey)).isEqualTo(100);
-        assertThat(balance(peerJdbc, sharedKey)).isEqualTo(500);
     }
 
     private static ApplicationContextRunner context() {
