@@ -128,4 +128,4 @@ bash gradlew bootRun --args='--server.address=127.0.0.1'
 | [DATABASE.md](DATABASE.md) | 데이터 모델 및 원장 설계 |
 | [TESTING.md](TESTING.md) | 테스트 환경 구성 및 실행 절차 |
 | [HANDOFF.md](HANDOFF.md) | 개발 및 검수 이력 |
-| [Portfolio](http://pollen-toothpaste-183.notion.site/Portfolio-FULL-43307f4213598107801cf3274a1bdcff) | 상세 기술 설계 및 검증 사례 |
+| Portfolio | 상세 기술 설계 및 검증 사례 |
