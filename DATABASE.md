@@ -111,3 +111,9 @@ SHOW CREATE TABLE events_payouts_history;
 ```
 
 위 SQL은 현재 DB 스키마를 조회할 뿐 변경하지 않습니다. `DB_USERNAME`과 `DB_PASSWORD` 값을 문서나 로그에 노출하지 마세요.
+
+### Local Development Setup
+
+`.env.example`을 `.env`로 복사한다. `MYSQL_DATABASE=event_payout`을 유지하고 `MYSQL_USER`에 개발용 MySQL 앱 계정을 지정한다. `MYSQL_ROOT_PASSWORD`와 `MYSQL_PASSWORD`에는 각각 별도의 로컬 비밀번호를 설정한다. 이 값은 새 개발 볼륨 초기화에 적용된다. 기존 볼륨에는 현재 설정된 계정을 사용한다.
+
+Gradle을 실행하는 셸에 `DB_USERNAME`과 `DB_PASSWORD`를 설정한다. 각각 개발용 `.env`의 `MYSQL_USER`와 `MYSQL_PASSWORD`에 대응한다. Compose의 `--env-file` 설정은 Gradle 실행 셸의 환경변수를 설정하지 않으므로 두 값을 셸에서 별도로 내보낸다. 자격 파일과 비밀번호는 비공개로 관리한다.
